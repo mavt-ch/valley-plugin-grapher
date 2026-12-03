@@ -175,6 +175,30 @@ describe('the grapher block in a note', () => {
     expect(await mock.api.data.files.readText('graphs.json')).toBeNull()
   })
 
+  it('reads the speed of a flowing field', () => {
+    const spec = parseGrapherFence(['flow', 'flow 2', 'flow ½', 'flow: 0.5x', 'flow 1×', 'flow 9'].map((option) => `F(x, y) = (-y, x) ; ${option}`).join('\n'))
+    expect(spec.rows.map((row) => [row.flow === true, row.flowSpeed])).toEqual([[true, undefined], [true, 2], [true, 0.5], [true, 0.5], [true, undefined], [false, undefined]])
+    expect(spec.problems.map((problem) => problem.args.line)).toEqual([6])
+  })
+
+  it('reads the coordinates of 3D rows, also from the views that joined 3D', () => {
+    const cylindrical = parseGrapherFence('view: cylindrical\nr = 2 ; -1 .. 1\nρ = 2 ; spherical\nz = x y ; xyz')
+    expect(cylindrical).toMatchObject({ mode: 'space', range: 5, problems: [] })
+    expect(cylindrical.rows.map((row) => row.system)).toEqual(['cylindrical', 'spherical', undefined])
+    expect(parseGrapherFence('view: spherical\nrange: 8\nρ = 2')).toMatchObject({ mode: 'space', range: 8, rows: [{ system: 'spherical' }] })
+    expect(parseGrapherFence('view: 3d\nr = 2 ; cylindrical')).toMatchObject({ mode: 'space', range: null, rows: [{ system: 'cylindrical' }] })
+    expect(parseGrapherFence('view: parametric\nscale: log\n(t, t)')).toMatchObject({ mode: 'cartesian', scale: 'log', problems: [] })
+    expect(parseGrapherFence('y = x ; spherical').rows[0].system).toBeUndefined()
+  })
+
+  it('reads π in slider bounds and names a wrong range by its line', async () => {
+    const el = block(mount(), 'view: parametric\n(cos t, sin(a t)) ; 0 .. p\na = 1 ; slider -pi .. 2pi')
+    const scope = within(el)
+    expect(await scope.findByText('Line 2: “p” is not defined')).toBeTruthy()
+    const slider = scope.getByRole('slider', { name: 'Value of a' }) as HTMLInputElement
+    expect([Number(slider.min), Number(slider.max)]).toEqual([-Math.PI, 2 * Math.PI])
+  })
+
   it('opens its rows as a new graph tab', async () => {
     const mock = mount()
     const el = block(mock, 'view: parametric\n(cos t, sin t) ; 0 .. π ; green')
@@ -188,9 +212,9 @@ describe('the grapher block in a note', () => {
     await waitFor(async () => {
       const saved = JSON.parse(await mock.api.data.files.readText('graphs.json') ?? '{}') as { graphs: Record<string, { mode: string; sheets: Record<string, { text: string; from: string; to: string; color: string }[]> }> }
       const graph = saved.graphs[call.instanceId!]
-      expect(graph.mode).toBe('parametric')
-      expect(graph.sheets.parametric[0]).toMatchObject({ text: '(cos t, sin t)', from: '0', to: 'π', color: 'palette:green' })
-      expect(graph.sheets.parametric[1].text).toBe('')
+      expect(graph.mode).toBe('cartesian')
+      expect(graph.sheets.cartesian[0]).toMatchObject({ text: '(cos t, sin t)', from: '0', to: 'π', color: 'palette:green' })
+      expect(graph.sheets.cartesian[1].text).toBe('')
     }, { timeout: 2000 })
   })
 

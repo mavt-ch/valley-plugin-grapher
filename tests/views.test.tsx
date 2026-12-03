@@ -1,9 +1,10 @@
 import React from 'react'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import type { UiMenuItem } from '@valley/plugin-sdk'
 import { createMockValleyApi, loadPackageWasm, type PackageWasmModule } from '@valley/plugin-testkit'
-import { getStore } from '../src/store'
-import { SCALE_AXES } from '../src/model'
+import { LEGACY_FILE, getStore } from '../src/store'
+import { SCALE_AXES, graphOf } from '../src/model'
 import { pluginDataDirectoryPath } from '@valley/plugin-sdk/paths'
 import type { ValleyPluginManifest } from '@valley/plugin-sdk/types'
 import * as plugin from '../src/index'
@@ -46,7 +47,7 @@ describe('the sidebar', () => {
     expect(screen.getByDisplayValue('y = x^2 - 2')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'View: Cartesian' }))
     const options = within(screen.getByRole('radiogroup', { name: 'Coordinate system' })).getAllByRole('radio')
-    expect(options.map((option) => option.querySelector('.grapher-view-option-name')?.textContent)).toEqual(['Cartesian', 'Polar', 'Parametric', '3D', 'Cylindrical', 'Spherical', 'Complex', 'Complex 3D'])
+    expect(options.map((option) => option.querySelector('.grapher-view-option-name')?.textContent)).toEqual(['Cartesian', 'Polar', '3D', 'Complex', 'Complex 3D'])
     expect(options[0].getAttribute('aria-checked')).toBe('true')
     expect(screen.queryByDisplayValue('y = x^2 - 2')).toBeNull()
     fireEvent.keyDown(options[0], { key: 'Escape' })
@@ -87,7 +88,7 @@ describe('the sidebar', () => {
     expect(screen.queryByRole('group', { name: 'Axis scale' })).toBeNull()
     act(() => getStore().setScale('main', 'cartesian', 'linear'))
     await waitFor(async () => expect(JSON.parse((await mock.api.data.files.readText('graphs.json')) ?? '{}').scales).toBeUndefined(), { timeout: 2000 })
-    // Polar has labels but no scale; 3D keeps the labels picker; parametric has both.
+    // Polar has labels but no scale; 3D keeps the labels picker.
     await pick('Polar')
     expect(await screen.findByDisplayValue('r = 1 + cos(θ)')).toBeTruthy()
     expect(screen.getByRole('button', { name: /^Axis labels/ })).toBeTruthy()
@@ -97,8 +98,7 @@ describe('the sidebar', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Axis labels: Axes in real numbers' }))
     fireEvent.click(within(screen.getByRole('group', { name: 'Axis labels' })).getByRole('button', { name: /^Axes in multiples of π/ }))
     await waitFor(async () => expect(await mock.api.data.files.readText('graphs.json')).toContain('"space": "pi"'), { timeout: 2000 })
-    await pick('Parametric')
-    expect(await screen.findByRole('button', { name: 'Axis scale: Linear' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /^Axis scale/ })).toBeNull()
     expect(SCALE_AXES.log).toBe(3)
   })
 
@@ -113,6 +113,232 @@ describe('the sidebar', () => {
     expect(await screen.findByDisplayValue('m = 1')).toBeTruthy()
     expect(await screen.findByRole('slider', { name: 'Value of m' })).toBeTruthy()
     await waitFor(async () => expect(await mock.api.data.files.readText('graphs.json')).toContain('"m = 1"'), { timeout: 2000 })
+  })
+
+  const ranged = (text: string, mode = 'parametric', row: Record<string, unknown> = {}): Record<string, string> => ({ [FILE]: JSON.stringify({ version: 1, mode, sheets: { [mode]: [{ id: 'a', text, ...row }] } }) })
+  /** Types a text into a field one character at a time, the field keeping its place in the document throughout. */
+  const type = (field: HTMLElement, text: string): void => {
+    act(() => field.focus())
+    for (let end = 1; end <= text.length; end++) {
+      fireEvent.change(field, { target: { value: text.slice(0, end) } })
+      expect(field.isConnected).toBe(true)
+      expect(document.activeElement).toBe(field)
+    }
+  }
+
+  it('takes pi in a range field one letter at a time and keeps the last range meanwhile', async () => {
+    mount(ranged('(prod(n, 1, 2, t/n), sin t)', 'parametric', { to: '5' }))
+    render(<Sidebar />)
+    const field = await screen.findByRole('textbox', { name: 'End of t' }) as HTMLInputElement
+    type(field, 'p')
+    expect(screen.queryByRole('button', { name: /Add slider/ })).toBeNull()
+    expect(field.value).toBe('p')
+    const saved = (): string => graphOf(getStore().getSnapshot().document, getStore().getSnapshot().active).sheets.cartesian[0].to
+    expect(saved()).toBe('5')
+    type(field, '-2pi/3')
+    expect(saved()).toBe('-2pi/3')
+    fireEvent.keyDown(field, { key: 'Escape' })
+    expect(saved()).toBe('5')
+    expect(field.value).toBe('5')
+  })
+
+  it('keeps the range fields of a row whose bound is wrong and names the fault once the field is left', async () => {
+    mount(ranged('(cos t, sin t)'))
+    render(<Sidebar />)
+    const field = await screen.findByRole('textbox', { name: 'End of t' }) as HTMLInputElement
+    type(field, 'p')
+    act(() => field.blur())
+    expect(await screen.findByRole('button', { name: 'Add slider p' })).toBeTruthy()
+    expect(screen.getByText('“p” is not defined')).toBeTruthy()
+    expect(field.isConnected).toBe(true)
+    expect(field.value).toBe('p')
+    expect(field.getAttribute('aria-invalid')).toBe('true')
+    type(field, 'pi')
+    expect(screen.queryByRole('button', { name: 'Add slider p' })).toBeNull()
+    expect(field.getAttribute('aria-invalid')).toBeNull()
+  })
+
+  it('keeps the step and count fields of level curves while they are typed into', async () => {
+    mount(ranged('f(x, y) = x y', 'cartesian'))
+    render(<Sidebar />)
+    type(await screen.findByRole('textbox', { name: 'Step between levels' }), 'pi/4')
+    expect(screen.queryByRole('button', { name: /Add slider/ })).toBeNull()
+    type(screen.getByRole('textbox', { name: 'Step between levels' }), 'q')
+    act(() => screen.getByRole('textbox', { name: 'Step between levels' }).blur())
+    expect(screen.getByRole('button', { name: 'Add slider q' })).toBeTruthy()
+    const step = screen.getByRole('textbox', { name: 'Step between levels' })
+    act(() => step.focus())
+    fireEvent.change(step, { target: { value: '' } })
+    act(() => step.blur())
+    const count = screen.getByRole('spinbutton', { name: 'Number of levels' }) as HTMLInputElement
+    act(() => count.focus())
+    fireEvent.change(count, { target: { value: '' } })
+    expect(count.value).toBe('')
+    fireEvent.change(count, { target: { value: '12' } })
+    expect(graphOf(getStore().getSnapshot().document, getStore().getSnapshot().active).sheets.cartesian[0].levels).toBe(12)
+    fireEvent.change(count, { target: { value: '' } })
+    act(() => count.blur())
+    expect(count.value).toBe('12')
+  })
+
+  it('waits for a pause in typing before it offers a slider for a half-typed word', async () => {
+    mount()
+    render(<Sidebar />)
+    const inputs = await screen.findAllByRole('textbox', { name: /Expression/ })
+    const input = inputs[inputs.length - 1]
+    type(input, 'y = p')
+    expect(screen.queryByRole('button', { name: 'Add slider p' })).toBeNull()
+    expect(input.getAttribute('aria-invalid')).toBeNull()
+    expect(await screen.findByRole('button', { name: 'Add slider p' }, { timeout: 3000 })).toBeTruthy()
+    fireEvent.change(input, { target: { value: 'y = pi' } })
+    expect(screen.queryByRole('button', { name: 'Add slider p' })).toBeNull()
+    fireEvent.change(input, { target: { value: 'y = k' } })
+    act(() => input.blur())
+    expect(screen.getByRole('button', { name: 'Add slider k' })).toBeTruthy()
+  })
+
+  it('reads pi in a slider bound and pulls the value in only once the bound is typed', async () => {
+    mount(ranged('a = 8', 'cartesian'))
+    render(<Sidebar />)
+    const max = await screen.findByRole('textbox', { name: 'Maximum of a' }) as HTMLInputElement
+    type(max, '30')
+    act(() => max.blur())
+    expect(screen.getByDisplayValue('a = 8')).toBeTruthy()
+    type(max, '2pi')
+    act(() => max.blur())
+    expect(max.value).toBe('6.2831853')
+    expect(screen.getByDisplayValue('a = 6.2831853')).toBeTruthy()
+  })
+
+  it('gives a written multiple of π a slider and shows its value', async () => {
+    mount(ranged('a = pi/2', 'cartesian'))
+    render(<Sidebar />)
+    const slider = await screen.findByRole('slider', { name: 'Value of a' })
+    expect(screen.getByText('= 1.57079633')).toBeTruthy()
+    expect(screen.getByDisplayValue('a = pi/2')).toBeTruthy()
+    fireEvent.change(slider, { target: { value: '2.5' } })
+    expect(screen.getByDisplayValue('a = 2.5')).toBeTruthy()
+    expect(screen.queryByText(/^= /)).toBeNull()
+  })
+
+  it('keeps a slider bound it cannot read and says why, and leaves the value alone without an edit', async () => {
+    mount(ranged('a = 20', 'cartesian'))
+    render(<Sidebar />)
+    const max = await screen.findByRole('textbox', { name: 'Maximum of a' }) as HTMLInputElement
+    act(() => { max.focus(); max.blur() })
+    expect(screen.getByDisplayValue('a = 20')).toBeTruthy()
+    type(max, 'abc')
+    expect(screen.queryByText(/^A slider bound is/)).toBeNull()
+    act(() => max.blur())
+    expect(max.value).toBe('abc')
+    expect(max.getAttribute('aria-invalid')).toBe('true')
+    expect(screen.getByText(/^A slider bound is/)).toBeTruthy()
+    type(max, '-30')
+    act(() => max.blur())
+    expect(max.value).toBe('-30')
+    expect(screen.getByDisplayValue('a = 20')).toBeTruthy()
+    expect(screen.getByText(/^A slider bound is/)).toBeTruthy()
+    type(max, '30')
+    act(() => max.blur())
+    expect(max.value).toBe('30')
+    expect(max.getAttribute('aria-invalid')).toBeNull()
+    expect(screen.queryByText(/^A slider bound is/)).toBeNull()
+    type(max, '3')
+    fireEvent.keyDown(max, { key: 'Escape' })
+    expect(max.value).toBe('30')
+    expect(screen.getByDisplayValue('a = 20')).toBeTruthy()
+    type(max, 'x')
+    act(() => max.blur())
+    act(() => max.focus())
+    fireEvent.keyDown(max, { key: 'Escape' })
+    expect(max.value).toBe('30')
+    expect(screen.queryByText(/^A slider bound is/)).toBeNull()
+  })
+
+  it('puts back the bound it had when a half-typed one was applied on the way to one it cannot read', async () => {
+    mount(ranged('a = 2', 'cartesian'))
+    render(<Sidebar />)
+    const max = await screen.findByRole('textbox', { name: 'Maximum of a' }) as HTMLInputElement
+    type(max, '-3x')
+    act(() => max.blur())
+    expect(max.value).toBe('-3x')
+    expect(screen.getByText(/^A slider bound is/)).toBeTruthy()
+    expect((screen.getByRole('slider', { name: 'Value of a' }) as HTMLInputElement).max).toBe('10')
+    expect(screen.getByDisplayValue('a = 2')).toBeTruthy()
+  })
+
+  it('picks the coordinates of a 3D row from the letters at its end and carries on in them', async () => {
+    const mock = mount(ranged('z = x y', 'space'))
+    const openMenu = vi.spyOn(mock.api.ui, 'openMenu').mockResolvedValue(null)
+    render(<><Sidebar /><GraphTab /></>)
+    await screen.findByDisplayValue('z = x y')
+    const tag = (row: number): HTMLElement => within(screen.getAllByRole('listitem')[row]).getByRole('button', { name: /^Coordinates/ })
+    expect(tag(0).textContent).toBe('xyz')
+    expect(tag(0).hasAttribute('data-quiet')).toBe(true)
+    fireEvent.click(tag(1))
+    const items = openMenu.mock.calls.at(-1)![0] as UiMenuItem[]
+    expect(items.map((item) => [item.label, item.checked])).toEqual([['Cartesian (x, y, z)', true], ['Cylindrical (r, φ, z)', false], ['Spherical (ρ, θ, φ)', false]])
+    act(() => { void items[1].onSelect!() })
+    expect(tag(1).textContent).toBe('rφz')
+    const second = screen.getAllByRole('textbox', { name: /Expression/ })[1] as HTMLInputElement
+    expect(second.placeholder).toBe('z = r^2')
+    fireEvent.change(second, { target: { value: 'r = 2' } })
+    await waitFor(() => expect(screen.getAllByRole('listitem')[1].getAttribute('data-kind')).toBe('coords'))
+    // The next row starts in the same coordinates; a slider has none and leaves them alone.
+    expect(tag(2).textContent).toBe('rφz')
+    fireEvent.change(screen.getAllByRole('textbox', { name: /Expression/ })[2], { target: { value: 'a = 1' } })
+    await waitFor(() => expect(screen.getAllByRole('listitem')[2].getAttribute('data-kind')).toBe('param'))
+    expect(within(screen.getAllByRole('listitem')[2]).queryByRole('button', { name: /^Coordinates/ })).toBeNull()
+    expect(tag(3).textContent).toBe('rφz')
+    await waitFor(async () => expect(await mock.api.data.files.readText('graphs.json')).toContain('"system": "cylindrical"'), { timeout: 2000 })
+  })
+
+  it('offers the coordinates an expression would read in', async () => {
+    mount(ranged('ρ = 1 + cos(θ)', 'space'))
+    render(<Sidebar />)
+    const row = (await screen.findAllByRole('listitem'))[0]
+    const read = await within(row).findByRole('button', { name: 'Read as Spherical (ρ, θ, φ)' })
+    // ρ is a spherical letter first; cylindrical coordinates read it as r.
+    expect(within(row).getAllByRole('button', { name: /^Read as/ }).map((button) => button.textContent)).toEqual(['Read as Spherical (ρ, θ, φ)', 'Read as Cylindrical (r, φ, z)'])
+    fireEvent.click(read)
+    await waitFor(() => expect(row.getAttribute('data-kind')).toBe('coords'))
+    expect(within(row).getByRole('textbox', { name: 'End of φ' }).getAttribute('placeholder')).toBe('π')
+    expect(within(row).queryByRole('button', { name: /^Read as/ })).toBeNull()
+    // The empty last row follows.
+    expect(within(screen.getAllByRole('listitem')[1]).getByRole('button', { name: /^Coordinates/ }).textContent).toBe('ρθφ')
+    fireEvent.change(within(row).getByRole('textbox', { name: /Expression/ }), { target: { value: 'x y' } })
+    fireEvent.click(await within(row).findByRole('button', { name: 'Read as Cartesian (x, y, z)' }))
+    await waitFor(() => expect(row.getAttribute('data-kind')).toBe('surface'))
+  })
+
+  it('types a template in the coordinates of the row, or starts one in its own', async () => {
+    mount(ranged('r = 2', 'space', { system: 'cylindrical' }))
+    render(<Sidebar />)
+    const bar = await screen.findByRole('toolbar', { name: 'Insert' })
+    const text = (row: number): string => (screen.getAllByRole('textbox', { name: /Expression/ })[row] as HTMLInputElement).value
+    const system = (row: number): unknown => graphOf(getStore().getSnapshot().document, getStore().getSnapshot().active).sheets.space[row].system
+    fireEvent.click(within(bar).getByRole('button', { name: 'Insert a double integral with its solid' }))
+    expect([text(1), system(1)]).toEqual(['int(1, 0, 2, 0, 2π, r, 2)', 'cylindrical'])
+    act(() => (document.activeElement as HTMLElement).blur())
+    fireEvent.click(within(bar).getByRole('button', { name: 'Insert a surface in spherical coordinates' }))
+    expect([text(2), system(2)]).toEqual(['ρ = 1 + cos(θ)', 'spherical'])
+    act(() => (document.activeElement as HTMLElement).blur())
+    fireEvent.click(within(bar).getByRole('button', { name: 'Insert a vector field in space' }))
+    expect([text(3), system(3)]).toEqual(['F(x, y, z) = (-y, x, 0)', undefined])
+  })
+
+  it('opens a file of the old views on the view they joined and keeps the file as it was', async () => {
+    const old = JSON.stringify({ version: 1, mode: 'parametric', sheets: { parametric: [{ id: 'a', text: '(2 cos t, sin t + 1)', to: 'pi' }, { id: 'b', text: 'm = 2' }] } })
+    const mock = mount({ [FILE]: old })
+    render(<Sidebar />)
+    expect(await screen.findByRole('button', { name: 'View: Cartesian' })).toBeTruthy()
+    expect(screen.getByDisplayValue('(2 cos t, sin t + 1)')).toBeTruthy()
+    expect(screen.queryByDisplayValue('y = x^2 - 2')).toBeNull()
+    expect(await mock.api.data.files.readText(LEGACY_FILE)).toBeNull()
+    fireEvent.change(screen.getByDisplayValue('m = 2'), { target: { value: 'm = 3' } })
+    await waitFor(async () => expect(await mock.api.data.files.readText('graphs.json')).toContain('m = 3'), { timeout: 2000 })
+    expect(await mock.api.data.files.readText(LEGACY_FILE)).toBe(old)
+    expect(JSON.parse((await mock.api.data.files.readText('graphs.json'))!).sheets.parametric).toBeUndefined()
   })
 
   it('typesets rows that are not being edited', async () => {
@@ -162,6 +388,8 @@ describe('the sidebar', () => {
     const row = screen.getAllByRole('listitem')[4]
     await waitFor(() => expect(row.getAttribute('data-kind')).toBe('table'))
     await waitFor(() => expect(row.querySelector('.grapher-value')?.textContent).toBe('Points: 1'))
+    // The cell being typed into holds its message back until typing pauses or the cell is left.
+    act(() => (document.activeElement as HTMLElement).blur())
     expect(within(row).getByRole('button', { name: 'Add slider k' })).toBeTruthy()
     expect(within(row).getByRole('button', { name: 'Hide graph' })).toBeTruthy()
     fireEvent.click(within(row).getByRole('switch', { name: 'Connect points' }))
@@ -252,6 +480,11 @@ describe('the graph tab', () => {
     expect(flow.getAttribute('aria-checked')).toBe('false')
     fireEvent.click(flow)
     expect(within(field).getByRole('switch', { name: 'Animate flow' }).getAttribute('aria-checked')).toBe('true')
+    const speeds = within(field).getByRole('radiogroup', { name: 'Flow speed' })
+    expect(within(speeds).getAllByRole('radio').map((radio) => [radio.textContent, radio.getAttribute('aria-checked')])).toEqual([['½×', 'false'], ['1×', 'true'], ['2×', 'false']])
+    fireEvent.click(within(speeds).getByRole('radio', { name: '2× speed' }))
+    await waitFor(async () => expect(await mock.api.data.files.readText('graphs.json')).toContain('"flowSpeed": 2'), { timeout: 2000 })
+    fireEvent.click(within(speeds).getByRole('radio', { name: '1× speed' }))
     // (The example bookmarks carry flowing fields of their own, so only the sheets are looked at.)
     const sheets = async (): Promise<string> => JSON.stringify(JSON.parse((await mock.api.data.files.readText('graphs.json')) ?? '{}').sheets)
     await waitFor(async () => expect(await sheets()).toContain('"flow":true'), { timeout: 2000 })
@@ -363,11 +596,10 @@ describe('the graph tab', () => {
   })
 
   it('draws cylindrical surfaces with a range row for each of their two coordinates', async () => {
-    const mock = mount()
+    const mock = mount({ [FILE]: JSON.stringify({ version: 1, mode: 'space', sheets: { space: [{ id: 'a', text: 'r = 1 + cos(φ)', system: 'cylindrical', from2: '-4', to2: '0' }] } }) })
     const { container } = render(<><Sidebar /><GraphTab /></>)
-    await pick('Cylindrical')
     expect(await screen.findByDisplayValue('r = 1 + cos(φ)')).toBeTruthy()
-    expect(await screen.findByLabelText(/^Cylindrical graph/)).toBeTruthy()
+    expect(await screen.findByLabelText(/^3D graph/)).toBeTruthy()
     const first = (await screen.findAllByRole('listitem'))[0]
     await waitFor(() => expect(first.getAttribute('data-kind')).toBe('coords'))
     expect(within(first).getByRole('textbox', { name: 'Start of φ' }).getAttribute('placeholder')).toBe('0')
@@ -379,11 +611,10 @@ describe('the graph tab', () => {
   })
 
   it('draws spherical surfaces and states the convention in the reference', async () => {
-    mount()
+    mount({ [FILE]: JSON.stringify({ version: 1, mode: 'space', sheets: { space: [{ id: 'a', text: 'ρ = 2', system: 'spherical', from2: '0', to2: 'π/4' }, { id: 'b', text: 'φ = π/4', system: 'spherical', from2: '0', to2: '2' }] } }) })
     const { container } = render(<><Sidebar /><GraphTab /><Reference /></>)
-    await pick('Spherical')
     expect(await screen.findByDisplayValue('ρ = 2')).toBeTruthy()
-    expect(await screen.findByLabelText(/^Spherical graph/)).toBeTruthy()
+    expect(await screen.findByLabelText(/^3D graph/)).toBeTruthy()
     const [sphere, cone] = await screen.findAllByRole('listitem')
     await waitFor(() => expect(cone.getAttribute('data-kind')).toBe('coords'))
     expect(within(sphere).getByRole('textbox', { name: 'End of φ' }).getAttribute('value')).toBe('π/4')

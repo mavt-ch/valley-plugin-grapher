@@ -4,11 +4,14 @@ import { React, api } from './runtime'
 import { uiText } from './localization'
 import { exampleBookmarks } from './bookmarkExamples'
 import { loadPlotEngine, type Camera, type PlotEngine, type Viewport } from './engine'
+import { modeOf } from './legacyViews'
 import { NO_BOOKMARKS, addGroup, bookmarkId, deleteGroup, filedIn, folderItems, folderMode, moveBookmark, moveGroup, needsOf, sameExpression, withBookmarks, type Analyze, type BookmarkDrop } from './bookmarks'
-import { BOOKMARK_GROUP_NAME_MAX, MAIN_GRAPH, MAX_BOOKMARKS, MAX_BOOKMARK_GROUPS, MAX_GRAPHS, MAX_NOTE, MODES, createRow, defaultDocument, filled, defaultGraph, graphIdOf, graphIds, graphOf, normalizeDocument, rowId, withGraph, withTrailingRow, type AxisScale, type AxisUnits, type Bookmark, type BookmarkGroup, type BookmarkView, type Bookmarks, type Graph, type GrapherDocument, type Mode, type Row } from './model'
+import { BOOKMARK_GROUP_NAME_MAX, MAIN_GRAPH, MAX_BOOKMARKS, MAX_BOOKMARK_GROUPS, MAX_GRAPHS, MAX_NOTE, createRow, defaultDocument, filled, defaultGraph, graphIdOf, graphIds, graphOf, holdsLegacyViews, normalizeDocument, rowId, withGraph, withTrailingRow, type AxisScale, type AxisUnits, type Bookmark, type BookmarkGroup, type BookmarkView, type Bookmarks, type Graph, type GrapherDocument, type Mode, type Row } from './model'
 
 /** The sheets live in `.valley/plugins/data/grapher/graphs.json`. */
 export const GRAPHS_FILE = 'graphs.json'
+/** The file as it was before Parametric, Cylindrical and Spherical joined other views, kept once. */
+export const LEGACY_FILE = 'graphs.before-1.6.json'
 const SAVE_DELAY = 400
 /** Waits before retrying the engine: the frame's module list arrives with the host's first snapshot. */
 const ENGINE_RETRIES = [250, 1000, 3000]
@@ -58,6 +61,8 @@ export class GrapherStore {
   private readonly offs: (() => void)[] = []
   /** Session-only view of each graph's sheets (`graph:mode`), so switching modes or reopening the tab keeps the camera. */
   readonly viewports: Record<string, Viewport> = {}
+  /** The loaded file while it still holds views that joined others, until the first save (see `keepLegacy`). */
+  private legacy: string | null = null
   /** Session-only camera of each graph's 3D sheets (`graph:mode`). */
   readonly cameras: Record<string, Camera> = {}
 
@@ -142,7 +147,9 @@ export class GrapherStore {
     try {
       const file = await this.api.data.files.readTextBaseline(GRAPHS_FILE)
       if (this.disposed) return
-      const parsed = file ? normalizeDocument(JSON.parse(file.content)) : defaultDocument()
+      const stored: unknown = file ? JSON.parse(file.content) : null
+      const parsed = file ? normalizeDocument(stored) : defaultDocument()
+      this.legacy = file && holdsLegacyViews(stored) ? file.content : null
       const document = withExamples(parsed)
       this.baseline = file?.baseline ?? null
       this.written = file?.content ?? null
@@ -169,7 +176,9 @@ export class GrapherStore {
     const file = await this.api.data.files.readTextBaseline(GRAPHS_FILE).catch(() => null)
     if (this.disposed || this.timer !== null || this.unsaved || !file || file.content === this.written) return
     try {
-      const document = withExamples(normalizeDocument(JSON.parse(file.content)))
+      const stored: unknown = JSON.parse(file.content)
+      const document = withExamples(normalizeDocument(stored))
+      this.legacy = holdsLegacyViews(stored) ? file.content : null
       this.adoptCameras(document)
       this.baseline = file.baseline
       this.written = file.content
@@ -199,7 +208,7 @@ export class GrapherStore {
     const document = this.snapshot.document
     if (!this.snapshot.loaded || id === MAIN_GRAPH || document.graphs[id] || document.tabs?.[id]) return
     const main = graphOf(document, MAIN_GRAPH)
-    const mode = MODES.includes(id as Mode) ? (id as Mode) : main.mode
+    const mode = modeOf(id) ?? main.mode
     this.change(withGraph(document, id, { mode, sheets: main.sheets, units: main.units, scales: main.scales }))
   }
 
@@ -599,10 +608,21 @@ export class GrapherStore {
     return Object.keys(cameras).length ? { ...rest, cameras } : rest
   }
 
+  /** Before the first save in the new form, the file as it was is kept beside it; an earlier copy is never replaced. */
+  private async keepLegacy(): Promise<void> {
+    if (this.legacy === null) return
+    if (await this.api.data.files.readText(LEGACY_FILE) === null) {
+      const kept = await this.api.data.files.writeTextGuarded(LEGACY_FILE, this.legacy, null)
+      if (!kept.ok) throw new Error(`${LEGACY_FILE} could not be written, so graphs.json was left as it is.`)
+    }
+    this.legacy = null
+  }
+
   private save(): Promise<void> {
     const content = JSON.stringify(this.saved(), null, 2) + '\n'
     const run = async (): Promise<void> => {
       if (content === this.written) return
+      await this.keepLegacy()
       const result = await this.api.data.files.writeTextGuarded(GRAPHS_FILE, content, this.baseline)
       if (!result.ok) throw new Error('graphs.json changed in another window. Reload Grapher before editing again.')
       this.baseline = result.baseline

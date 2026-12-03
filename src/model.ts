@@ -1,6 +1,8 @@
 import { normalizePaletteValue, paletteRef } from '@valley/plugin-sdk/palette'
 import { AXIS_UNITS } from './draw'
 import { MAX_TABLE_ROWS, type Cells } from './table'
+import { isSystem, type System } from './coordinates'
+import { LEGACY_VIEWS, inSystem, legacyView, modeOf, nameDefinedBy, renameInRow, withoutCollisions, type LegacyView } from './legacyViews'
 import { MODES, viewOf, type AxisUnits, type Example, type Mode } from './views'
 
 /** The view of a sheet (see `src/views/`). Each keeps its own rows. */
@@ -21,6 +23,7 @@ export interface Animation {
 }
 
 export const ANIMATION_SPEEDS = [0.25, 0.5, 1, 2, 4] as const
+export const FLOW_SPEEDS: readonly number[] = [0.5, 1, 2]
 export const DEFAULT_ANIMATION: Animation = { direction: 'forward', speed: 1, loop: true }
 
 /** A table of points: column names and the cells, x and y per row, each a number or a constant expression. */
@@ -42,10 +45,14 @@ export interface Row {
   from2: string
   to2: string
   slider: Slider
+  /** The coordinates a row of the 3D view is written in (added later: absent means x, y and z). */
+  system?: System
   /** Vector fields: shade each arrow by its magnitude (added later: absent means on). */
   magnitude?: boolean
-  /** Vector fields: let the arrows drift along the field (added later: absent means still). */
+  /** Vector fields: let particles flow along the field (added later: absent means still). */
   flow?: boolean
+  /** How fast it flows (added later: absent means 1×). */
+  flowSpeed?: number
   /** Level curves (added later, each absent until set): the most levels in view (absent means 10), the step between them
    * (absent or empty means automatic), their value labels (absent means on) and, for a surface z = f(x, y), the curves on the floor. */
   levels?: number
@@ -195,16 +202,21 @@ export function nextColor(rows: readonly Row[]): string {
   return free ?? paletteRef(order[rows.length % order.length])
 }
 
-export function createRow(rows: readonly Row[], text = '', range: Partial<Pick<Row, 'from' | 'to' | 'from2' | 'to2' | 'floor'>> = {}): Row {
-  return { id: rowId(), text, color: nextColor(rows), hidden: false, from: range.from ?? '', to: range.to ?? '', from2: range.from2 ?? '', to2: range.to2 ?? '', slider: { ...DEFAULT_SLIDER }, ...(range.floor ? { floor: true } : {}) }
+export function createRow(rows: readonly Row[], text = '', range: Partial<Pick<Row, 'from' | 'to' | 'from2' | 'to2' | 'floor' | 'system'>> = {}): Row {
+  return { id: rowId(), text, color: nextColor(rows), hidden: false, from: range.from ?? '', to: range.to ?? '', from2: range.from2 ?? '', to2: range.to2 ?? '', slider: { ...DEFAULT_SLIDER }, ...(range.floor ? { floor: true } : {}), ...(range.system ? { system: range.system } : {}) }
 }
 
-/** Every sheet ends in one empty row to type into, like a fresh line on paper. */
+/** The coordinates the next row of a sheet starts in: those of the last expression in the picture, definitions aside. */
+export function nextSystem(rows: readonly Row[]): System | undefined {
+  return rows.filter((row) => filled(row) && !row.hidden && !row.table && nameDefinedBy(row) === null).at(-1)?.system
+}
+
+/** Every sheet ends in one empty row to type into, like a fresh line on paper; it starts in the coordinates of the last expression. */
 export function withTrailingRow(rows: readonly Row[]): Row[] {
   const next = [...rows]
   const loose = (row: Row | undefined): boolean => row !== undefined && !filled(row)
   while (next.length > 1 && loose(next[next.length - 1]) && loose(next[next.length - 2])) next.pop()
-  if (!loose(next[next.length - 1])) next.push(createRow(next))
+  if (!loose(next[next.length - 1])) next.push(createRow(next, '', { system: nextSystem(next) }))
   return next
 }
 
@@ -303,8 +315,10 @@ function normalizeRow(value: unknown, rows: readonly Row[]): Row | null {
     from2: text(record.from2),
     to2: text(record.to2),
     slider: min < max && step > 0 ? { min, max, step } : { ...DEFAULT_SLIDER },
+    ...(isSystem(record.system) ? { system: record.system } : {}),
     ...(typeof record.magnitude === 'boolean' ? { magnitude: record.magnitude } : {}),
     ...(record.flow === true ? { flow: true } : {}),
+    ...(FLOW_SPEEDS.includes(record.flowSpeed as number) && record.flowSpeed !== 1 ? { flowSpeed: record.flowSpeed as number } : {}),
     ...(typeof record.levels === 'number' && Number.isInteger(record.levels) && record.levels >= 1 && record.levels <= MAX_LEVELS ? { levels: record.levels } : {}),
     ...(typeof record.step === 'string' && record.step ? { step: text(record.step) } : {}),
     ...(typeof record.labels === 'boolean' ? { labels: record.labels } : {}),
@@ -400,9 +414,69 @@ function normalizeGraph(record: { mode?: unknown; sheets?: unknown; units?: unkn
     graph.mode = 'cartesian'
     graph.units.cartesian ??= 'pi'
   } else {
-    graph.mode = MODES.includes(record.mode as Mode) ? (record.mode as Mode) : 'cartesian'
+    graph.mode = modeOf(record.mode) ?? 'cartesian'
   }
+  joinLegacyViews(graph, record.mode, sheets, units, scales)
   return graph
+}
+
+const EXAMPLE_FIELDS = ['text', 'from', 'to', 'from2', 'to2'] as const
+const sameAsExamples = (rows: readonly Row[], view: LegacyView): boolean =>
+  rows.length === view.examples.length && rows.every((row, index) => EXAMPLE_FIELDS.every((field, at) => row[field] === (view.examples[index][at] ?? '')))
+const sameAsDefault = (rows: readonly Row[], mode: Mode): boolean => {
+  const fresh = defaultSheet(mode).filter(filled)
+  return rows.length === fresh.length && rows.every((row, index) => EXAMPLE_FIELDS.every((field) => row[field] === fresh[index][field]))
+}
+
+/** Kept out of the picture: hidden, except a slider, which draws nothing. */
+const asHidden = (row: Row): Row => (!row.table && nameDefinedBy(row) !== null && !/\(/.test(row.text.split('=')[0]) ? row : { ...row, hidden: true })
+
+/** What a view drew nothing for and the view it joined draws: level curves of f(x, y), and the area under an integral. */
+const newlyDrawn = (row: Row): boolean => /^\s*\p{L}\w*\s*\(\s*x\s*,\s*y\s*\)\s*:?=/u.test(row.text) || /^\s*(?:int(?:egral)?\s*\(|∫)/i.test(row.text)
+
+/**
+ * The sheets of views that joined another one (see `legacyViews.ts`): their rows move onto its sheet. The picture stays
+ * as it was: what the graph showed stays shown, the rows of the other sheets come below it hidden, sheets of examples
+ * nobody edited are dropped, and names the sheets both define are told apart by a subscript.
+ */
+function joinLegacyViews(graph: Graph, mode: unknown, sheets: Record<string, unknown>, units: Record<string, unknown>, scales: Record<string, unknown>): void {
+  for (const into of new Set(Object.values(LEGACY_VIEWS).map((view) => view.into))) {
+    const joined = Object.entries(LEGACY_VIEWS).filter(([, view]) => view.into === into).map(([id, view]) => {
+      const rows = (readRows(sheets[id]) ?? []).filter(filled)
+      return { id, view, taken: view.taken, rows: rows.length === 0 || (sameAsExamples(rows, view) && mode !== id) ? [] : rows.map((row) => inSystem(row, view.system)) }
+    }).filter(({ rows }) => rows.length)
+    if (!joined.length) continue
+    const own = { id: into as string, taken: [] as readonly string[], rows: graph.sheets[into].filter(filled) }
+    const ownFresh = sameAsDefault(own.rows, into)
+    // Examples give way to rows someone wrote, unless they are what the graph shows.
+    const parts = [...(ownFresh && mode !== into ? [] : [own]), ...joined]
+    const shown = parts.find(({ id }) => id === mode) ?? parts[0]
+    let rows: Row[] = []
+    for (const part of [shown, ...parts.filter((entry) => entry !== shown)]) {
+      const ids = new Set(rows.map((row) => row.id))
+      const added = withoutCollisions(rows, part.rows, part.taken).map((row) => (ids.has(row.id) ? { ...row, id: rowId() } : row))
+      const visible = part === shown
+      rows = [...rows, ...added.map((row) => (!visible || (into === 'cartesian' && part !== own && newlyDrawn(row)) ? asHidden(row) : row))]
+    }
+    graph.sheets[into] = withTrailingRow(rows)
+    if (shown === own) continue
+    if (AXIS_UNITS.includes(units[shown.id] as AxisUnits)) graph.units[into] = units[shown.id] as AxisUnits
+    else delete graph.units[into]
+    const scale = scales[shown.id] as AxisScale
+    const { [into]: _previous, ...others } = graph.scales ?? {}
+    graph.scales = into === 'cartesian' && scale !== 'linear' && AXIS_SCALES.includes(scale) ? { ...others, [into]: scale } : others
+    if (!Object.keys(graph.scales).length) delete graph.scales
+  }
+}
+
+/** A bookmark of a view that joined another one, with its definitions: in its coordinates, and free of names taken there. */
+function joinedBookmark(view: LegacyView, row: Row, needs: readonly Row[]): [Row, Row[]] {
+  let rows = [row, ...needs].map((entry) => inSystem(entry, view.system))
+  const used = new Set(rows.map(nameDefinedBy))
+  for (const name of view.taken) {
+    if (used.has(name)) rows = rows.map((entry) => renameInRow(entry, name, `${name}_1`))
+  }
+  return [rows[0], rows.slice(1)]
 }
 
 /** Reads the saved bookmarks: unnamed, duplicate or excess entries are dropped, a subgroup whose group is missing (or is
@@ -439,10 +513,13 @@ export function normalizeBookmarks(value: unknown): Bookmarks | null {
     if (!entry || typeof entry !== 'object') continue
     const { id, mode, row, needs, group } = entry as Record<string, unknown>
     const read = readRows([row])?.[0]
-    if (typeof id !== 'string' || !id || id.length > 128 || ids.has(id) || !MODES.includes(mode as Mode) || !read || !filled(read)) continue
+    const view = modeOf(mode)
+    const legacy = legacyView(mode)
+    if (typeof id !== 'string' || !id || id.length > 128 || ids.has(id) || !view || !read || !filled(read)) continue
     ids.add(id)
     const definitions = (readRows(Array.isArray(needs) ? needs.slice(0, MAX_BOOKMARK_NEEDS) : []) ?? []).filter(filled).map((need) => ({ ...need, hidden: false }))
-    items.push({ id, mode: mode as Mode, row: { ...read, hidden: false }, ...(definitions.length ? { needs: definitions } : {}), ...(typeof group === 'string' && known.has(group) ? { group } : {}) })
+    const [own, needed] = legacy ? joinedBookmark(legacy, read, definitions) : [read, definitions]
+    items.push({ id, mode: view, row: { ...own, hidden: false }, ...(needed.length ? { needs: needed } : {}), ...(typeof group === 'string' && known.has(group) ? { group } : {}) })
     if (items.length >= MAX_BOOKMARKS) break
   }
   return { groups: tree, items }
@@ -463,8 +540,20 @@ export function normalizeDocument(value: unknown): GrapherDocument {
     .filter((entry): entry is [string, string] => text(entry[0]) && text(entry[1]) && known(entry[1])).slice(0, MAX_GRAPHS * 4))
   const cameraFields = (entry: unknown): entry is Record<string, number> => !!entry && typeof entry === 'object' && Object.values(entry).every((field) => typeof field === 'number' && Number.isFinite(field))
     && (['cx', 'cy', 'scale'].every((key) => key in entry) || ['yaw', 'pitch', 'range'].every((key) => key in entry))
-  const cameras = Object.fromEntries(Object.entries(record.cameras && typeof record.cameras === 'object' ? record.cameras as Record<string, unknown> : {})
-    .filter((entry): entry is [string, Record<string, number>] => known(entry[0].slice(0, entry[0].lastIndexOf(':'))) && MODES.includes(entry[0].slice(entry[0].lastIndexOf(':') + 1) as Mode) && cameraFields(entry[1])))
+  const modes: Record<string, unknown> = { [MAIN_GRAPH]: record.mode, ...Object.fromEntries(Object.entries(stored).map(([id, graph]) => [id, (graph as { mode?: unknown } | null)?.mode])) }
+  const cameras: Record<string, Record<string, number>> = {}
+  for (const [key, camera] of Object.entries(record.cameras && typeof record.cameras === 'object' ? record.cameras as Record<string, unknown> : {})) {
+    const at = key.lastIndexOf(':')
+    const [id, view] = [key.slice(0, at), key.slice(at + 1)]
+    if (!known(id) || !cameraFields(camera)) continue
+    // A graph that showed a view which joined another one now shows that one, from the same place.
+    const showed = legacyView(modes[id])
+    if (MODES.includes(view as Mode) ? showed?.into !== view : modes[id] === view) cameras[`${id}:${modeOf(view)}`] = camera
+  }
+  for (const id of [MAIN_GRAPH, ...Object.keys(graphs)]) {
+    const showed = legacyView(modes[id])
+    if (showed?.homeRange && !cameras[`${id}:${showed.into}`]) cameras[`${id}:${showed.into}`] = { yaw: -0.6, pitch: 0.45, range: showed.homeRange }
+  }
   const bookmarks = normalizeBookmarks(record.bookmarks)
   const notes = Object.fromEntries(Object.entries(record.notes && typeof record.notes === 'object' ? record.notes as Record<string, unknown> : {})
     .filter((entry): entry is [string, string] => known(entry[0]) && typeof entry[1] === 'string' && entry[1] !== '' && entry[1].length <= MAX_NOTE))
@@ -473,10 +562,17 @@ export function normalizeDocument(value: unknown): GrapherDocument {
   for (const [id, entry] of Object.entries(record.bookmarkViews && typeof record.bookmarkViews === 'object' ? record.bookmarkViews as Record<string, unknown> : {})) {
     if (!known(id) || !entry || typeof entry !== 'object') continue
     const { mode, shown } = entry as Record<string, unknown>
-    if (!MODES.includes(mode as Mode)) continue
-    bookmarkViews[id] = { mode: mode as Mode, shown: [...new Set(Array.isArray(shown) ? shown.filter((item): item is string => typeof item === 'string' && items.has(item)) : [])] }
+    const view = modeOf(mode)
+    if (!view) continue
+    bookmarkViews[id] = { mode: view, shown: [...new Set(Array.isArray(shown) ? shown.filter((item): item is string => typeof item === 'string' && items.has(item)) : [])] }
   }
   return { version: 1, ...normalizeGraph(record), graphs, ...(Object.keys(notes).length ? { notes } : {}), ...(Object.keys(tabs).length ? { tabs } : {}), ...(Object.keys(cameras).length ? { cameras } : {}), ...(bookmarks ? { bookmarks } : {}), ...(Object.keys(bookmarkViews).length ? { bookmarkViews } : {}) }
+}
+
+/** Whether a stored file still has sheets, graphs or bookmarks of a view that joined another one. */
+export function holdsLegacyViews(value: unknown): boolean {
+  const text = JSON.stringify(value)
+  return Object.keys(LEGACY_VIEWS).some((id) => text.includes(`"${id}":[`) || text.includes(`"mode":"${id}"`))
 }
 
 /** The range variable of a row: θ for polar curves, t for plane and space curves. */

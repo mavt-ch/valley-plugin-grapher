@@ -1,13 +1,15 @@
 import { React, api } from './runtime'
-import type { ClipboardEvent, KeyboardEvent, MouseEvent, PointerEvent, ReactElement } from 'react'
+import type { ClipboardEvent, InputHTMLAttributes, KeyboardEvent, MouseEvent, PointerEvent, ReactElement, ReactNode } from 'react'
 import { paletteCssValue } from '@valley/plugin-sdk/palette'
 import type { UiMenuItem } from '@valley/plugin-sdk'
-import type { RowAnalysis } from './engine'
+import type { RowAnalysis, RowError, RowField } from './engine'
 import { Bookmark, BookmarkFilled, Check, ChevronDown, Grip, Pause, Play, Slider, TableIcon, Trash, Warning } from './icons'
 import { SliderAnimator, snap, startMotion } from './animate'
 import { uiText } from './localization'
-import { INTEGRAL_AXES, MathText } from './MathText'
-import { ANIMATION_SPEEDS, DEFAULT_ANIMATION, DEFAULT_LEVELS, MAIN_GRAPH, MAX_LEVELS, MODES, createRow, createTable, filled, graphOf, moveRow, rangeVariable, type Animation, type Mode, type Row, type Table } from './model'
+import { SYSTEMS, SYSTEM_IDS, XYZ, type System } from './coordinates'
+import { namesRead } from './legacyViews'
+import { MathText } from './MathText'
+import { ANIMATION_SPEEDS, DEFAULT_ANIMATION, DEFAULT_LEVELS, FLOW_SPEEDS, MAIN_GRAPH, MAX_LEVELS, MODES, createRow, createTable, filled, graphOf, nextSystem, moveRow, rangeVariable, type Animation, type Mode, type Row, type Table } from './model'
 import { getStore, useGrapher } from './store'
 import { BookmarkList, bookmarkMenu } from './BookmarkList'
 import { colorMenu } from './Settings'
@@ -21,6 +23,27 @@ const REFERENCE_SEGMENT = 'grapher.reference'
 
 const DRAWN = new Set(['function', 'polar', 'curve', 'point', 'implicit', 'surface', 'curve3', 'point3', 'region', 'cpoint', 'csurface', 'coords', 'psurface', 'implicit3', 'field', 'field3', 'contour', 'integral', 'volume', 'tangent', 'tplane', 'table'])
 
+/** How long typing has to pause before a row's error shows: until then `p` may become `pi` and `si` `sin`. */
+const TYPING_PAUSE = 1200
+
+/** Whether the focused input is being typed into: from a keystroke until a pause, or until `settle` (leaving the input). */
+function useTyping(): { typing: boolean; typed: (input: HTMLInputElement) => void; settle: () => void } {
+  const [typing, setTyping] = React.useState(false)
+  const timer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const settle = React.useCallback((): void => {
+    clearTimeout(timer.current)
+    setTyping(false)
+  }, [])
+  const typed = React.useCallback((input: HTMLInputElement): void => {
+    if (input.ownerDocument.activeElement !== input) return
+    clearTimeout(timer.current)
+    setTyping(true)
+    timer.current = setTimeout(settle, TYPING_PAUSE)
+  }, [settle])
+  React.useEffect(() => () => clearTimeout(timer.current), [])
+  return { typing, typed, settle }
+}
+
 /** The row whose input takes focus on its next render (after Enter adds a row or Backspace removes one). */
 let pendingFocus: string | null = null
 /** The selection a row's input takes with its next focus: the placeholder of an inserted template. */
@@ -32,6 +55,18 @@ const pendingNotice = new Map<string, string>()
 export const takesTables = (mode: Mode): boolean => {
   const view = viewOf(mode)
   return view.canvas === 'plane' && !view.complex
+}
+
+/** Views whose rows choose their coordinates: x, y, z or a curvilinear system. */
+export const takesSystems = (mode: Mode): boolean => {
+  const view = viewOf(mode)
+  return view.canvas === 'space' && view.systems === true
+}
+
+/** The row in other coordinates; a row in x, y and z carries no `system` at all, like a row of an older file. */
+function withSystem(row: Row, system: System | undefined): Row {
+  const { system: _, ...rest } = row
+  return system ? { ...rest, system } : rest
 }
 
 /** What a paste kept, in words: rows cut at the cap, columns left out, one column read as y values. */
@@ -87,7 +122,7 @@ export function sliderText(name: string, value: number, step: number): string {
  * replaces it; `table` turns the empty last row (or the focused empty row) into a table of points, and a template that
  * needs a definition such as f(x) gets it in a row above when the sheet has none.
  */
-export function insertTemplate(graph: string, mode: Mode, insert: Pick<Insert, 'text' | 'select' | 'needs'>, focused?: { id: string; start: number; end: number } | null): void {
+export function insertTemplate(graph: string, mode: Mode, insert: Pick<Insert, 'text' | 'select' | 'needs' | 'system' | 'forms'>, focused?: { id: string; start: number; end: number } | null): void {
   const store = getStore()
   store.updateRows(graph, mode, (rows) => {
     const table = insert.text === 'table'
@@ -98,10 +133,15 @@ export function insertTemplate(graph: string, mode: Mode, insert: Pick<Insert, '
       if (row.id !== target.id) return row
       if (table) return { ...row, text: '', table: createTable() }
       const [start, end] = typed && focused ? [Math.min(focused.start, row.text.length), Math.min(focused.end, row.text.length)] : [0, row.text.length]
-      const text = row.text.slice(0, start) + insert.text + row.text.slice(end)
-      const at = insert.select ? insert.text.indexOf(insert.select) : -1
-      pendingSelection = at >= 0 ? { id: row.id, start: start + at, end: start + at + insert.select!.length } : { id: row.id, start: start + insert.text.length, end: start + insert.text.length }
-      return { ...row, text }
+      // A template starts a row in its own coordinates; inside an expression it takes the form of the row's.
+      const alone = !row.text.slice(0, start).trim() && !row.text.slice(end).trim()
+      const form = !insert.system && row.system && viewOf(mode).canvas === 'space' ? insert.forms?.[row.system] ?? insert : insert
+      const text = row.text.slice(0, start) + form.text + row.text.slice(end)
+      const at = form.select ? form.text.indexOf(form.select) : -1
+      pendingSelection = at >= 0 ? { id: row.id, start: start + at, end: start + at + form.select!.length } : { id: row.id, start: start + form.text.length, end: start + form.text.length }
+      if (!alone || !takesSystems(mode)) return { ...row, text }
+      // A template without a form in the row's coordinates is written in x, y and z.
+      return withSystem({ ...row, text }, insert.system ?? (form === insert ? undefined : row.system))
     })
     pendingFocus = target.id
     const head = insert.needs?.split('=')[0].replace(/\s+/g, '')
@@ -223,6 +263,12 @@ interface RowProps {
   insertAfter: () => void
   remove: (focus: 'previous' | 'next') => void
   addSlider: (name: string) => void
+  /** Whether a text typed into a field of the row reads as its value, with the sheet as it is. */
+  accepts: (field: RowField, text: string) => boolean
+  /** Writes the row in other coordinates; an empty last row below it follows. */
+  setSystem: (system: System | undefined) => void
+  /** The other coordinates an expression that does not read as it stands would read in. */
+  readsIn: readonly (System | undefined)[]
   dragging: boolean
   startDrag: (event: PointerEvent<HTMLButtonElement>) => void
   /** Opens the bookmark list, renaming the group just made from the row menu. */
@@ -270,6 +316,7 @@ const SliderBody = ({ mode, row, edit, name, value }: Pick<RowProps, 'mode' | 'r
   const ref = React.useRef<HTMLDivElement>(null)
   const [playing, setPlaying] = React.useState(false)
   const [options, setOptions] = React.useState(false)
+  const [unread, setUnread] = React.useState({ min: false, max: false })
   const live = React.useRef({ bounds: { min: row.slider.min, max: row.slider.max }, settings })
   live.current = { bounds: { min: row.slider.min, max: row.slider.max }, settings }
   const run = React.useRef<{ animator: SliderAnimator; graph: string; row: string; written: string; off: () => void } | null>(null)
@@ -316,14 +363,21 @@ const SliderBody = ({ mode, row, edit, name, value }: Pick<RowProps, 'mode' | 'r
   React.useEffect(() => { if (run.current && run.current.graph !== active) stop() }, [active, stop])
   React.useEffect(() => stop, [stop])
 
-  // A bound that leaves the value outside the range pulls the value in, so the bar shows what was typed.
   const setBound = (key: 'min' | 'max') => (next: number): boolean => {
     const slider = { ...row.slider, min, max, [key]: next }
     if (!(slider.min < slider.max)) return false
-    const clamped = Math.min(slider.max, Math.max(slider.min, value))
-    edit((current) => ({ ...current, slider, ...(clamped !== value ? { text: sliderText(name, clamped, step) } : {}) }))
+    edit((current) => ({ ...current, slider }))
     return true
   }
+  // A bound that leaves the value outside the range pulls the value in once it is typed to the end: the 3 of 30 does not.
+  const pullIn = (): void => edit((current) => {
+    const bounds = current.slider
+    const clamped = Math.min(bounds.max, Math.max(bounds.min, value))
+    if (clamped === value) return current
+    const rounded = sliderText(name, clamped, step)
+    const inside = Number(rounded.slice(rounded.indexOf('=') + 1))
+    return { ...current, text: inside >= bounds.min && inside <= bounds.max ? rounded : `${name} = ${formatBound(clamped)}` }
+  })
   const setAnimation = (patch: Partial<Animation>): void => edit((current) => ({ ...current, animation: { ...(current.animation ?? DEFAULT_ANIMATION), ...patch } }))
   return (
     <div className="grapher-slider-block" ref={ref}>
@@ -364,9 +418,10 @@ const SliderBody = ({ mode, row, edit, name, value }: Pick<RowProps, 'mode' | 'r
         </button>
       </div>
       <div className="grapher-slider-bounds">
-        <BoundField value={min} align="start" label={uiText('slider.min', { name })} commit={setBound('min')} />
-        <BoundField value={max} align="end" label={uiText('slider.max', { name })} commit={setBound('max')} />
+        <BoundField value={min} align="start" label={uiText('slider.min', { name })} commit={setBound('min')} settle={pullIn} report={(bad) => setUnread((current) => ({ ...current, min: bad }))} />
+        <BoundField value={max} align="end" label={uiText('slider.max', { name })} commit={setBound('max')} settle={pullIn} report={(bad) => setUnread((current) => ({ ...current, max: bad }))} />
       </div>
+      {unread.min || unread.max ? <div className="grapher-error" role="status"><span>{uiText('slider.badBound')}</span></div> : null}
       {options ? (
         <div className="grapher-animation">
           <div className="grapher-units" role="radiogroup" aria-label={uiText('slider.direction')}>
@@ -392,23 +447,40 @@ const SliderBody = ({ mode, row, edit, name, value }: Pick<RowProps, 'mode' | 'r
 
 const formatBound = (value: number): string => String(Number(value.toPrecision(8)))
 
-/** A typed bound: a plain decimal number, with a decimal comma or a typographic minus accepted. */
+const BOUND = /^([-+]?)\s*((?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)?\s*([*·×⋅])?\s*(pi|π)?\s*(?:\/\s*(\d+\.?\d*|\.\d+))?$/i
+
+/** A typed bound: a decimal number, a multiple of π (`2pi`, `-π/2`) or a fraction, with a decimal comma or a typographic minus accepted. */
 export function parseBound(text: string): number | null {
-  const clean = text.trim().replace(/\u2212/g, '-').replace(',', '.')
-  if (!/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(clean)) return null
-  const value = Number(clean)
+  const [, sign, factor, times, pi, divisor] = BOUND.exec(text.trim().replace(/\u2212/g, '-').replaceAll(',', '.')) ?? []
+  if ((factor === undefined && pi === undefined) || (times !== undefined && (factor === undefined || pi === undefined))) return null
+  const value = (sign === '-' ? -1 : 1) * Number(factor ?? 1) * (pi === undefined ? 1 : Math.PI) / Number(divisor ?? 1)
   return Number.isFinite(value) ? value : null
 }
 
 /**
  * One end of a slider, under the bar's end. While focused it keeps the typed text, so the field can be emptied or start
- * with a minus or a point; each complete number that keeps min below max applies at once, Enter or leaving the field
- * shows the bound again and Escape puts back the bound it had when focused.
+ * with a minus or a point; each complete number that keeps min below max applies at once, and Escape puts back the bound
+ * it had when focused. Left with a text that is no such number, it keeps the text and reports it until it is corrected.
  */
-const BoundField = ({ value, align, label, commit }: { value: number; align: 'start' | 'end'; label: string; commit: (next: number) => boolean }): ReactElement => {
+const BoundField = ({ value, align, label, commit, settle, report }: { value: number; align: 'start' | 'end'; label: string; commit: (next: number) => boolean; settle: () => void; report: (bad: boolean) => void }): ReactElement => {
   const [draft, setDraft] = React.useState<string | null>(null)
   const [bad, setBad] = React.useState(false)
   const initial = React.useRef(value)
+  const changed = React.useRef(false)
+  const focused = React.useRef(false)
+  const cancelled = React.useRef(false)
+  const apply = (next: number): boolean => {
+    const applied = commit(next)
+    changed.current ||= applied
+    return applied
+  }
+  const clear = (): void => {
+    setDraft(null)
+    setBad(false)
+    report(false)
+  }
+  // Another edit of the bound, such as undo, replaces a text it could not read.
+  React.useEffect(() => { if (!focused.current && draft !== null && value !== initial.current) clear() }, [value])
   return (
     <input
       className={`grapher-slider-bound grapher-slider-bound-${align}`}
@@ -421,25 +493,45 @@ const BoundField = ({ value, align, label, commit }: { value: number; align: 'st
       aria-invalid={bad || undefined}
       onFocus={(event) => {
         initial.current = value
-        setDraft(formatBound(value))
+        changed.current = false
+        focused.current = true
+        if (!bad) setDraft(formatBound(value))
         event.currentTarget.select()
       }}
       onChange={(event) => {
         const text = event.target.value
         setDraft(text)
         const next = parseBound(text)
-        setBad(text.trim() !== '' && next !== null && !commit(next))
+        const refused = next !== null && !apply(next)
+        setBad(refused)
+        if (!refused) report(false)
       }}
-      onBlur={() => {
-        setDraft(null)
-        setBad(false)
+      onBlur={(event) => {
+        focused.current = false
+        if (cancelled.current) {
+          cancelled.current = false
+          clear()
+          return
+        }
+        const text = event.currentTarget.value.trim()
+        const next = parseBound(text)
+        if (draft === null || text === '' || text === formatBound(value) || (next !== null && apply(next))) {
+          clear()
+          if (changed.current) settle()
+        } else {
+          // What was typed on the way there, the -3 of -30, does not stay either.
+          if (changed.current) commit(initial.current)
+          setBad(true)
+          report(true)
+        }
       }}
       onKeyDown={(event) => {
         if (event.key === 'Enter') event.currentTarget.blur()
         else if (event.key === 'Escape') {
           event.preventDefault()
           event.stopPropagation()
-          commit(initial.current)
+          cancelled.current = true
+          if (changed.current) commit(initial.current)
           event.currentTarget.blur()
         }
       }}
@@ -447,20 +539,64 @@ const BoundField = ({ value, align, label, commit }: { value: number; align: 'st
   )
 }
 
-/** One range row, `from ≤ variable ≤ to`, editing the row's first (`from`, `to`) or second (`from2`, `to2`) range. */
-const Domain = ({ row, edit, keys, variable, placeholders }: Pick<RowProps, 'row' | 'edit'> & { keys: readonly ['from', 'to'] | readonly ['from2', 'to2']; variable: string; placeholders: readonly [string, string] }): ReactElement => {
-  const field = (key: 'from' | 'to' | 'from2' | 'to2', label: 'range.from' | 'range.to', placeholder: string): ReactElement => (
+/**
+ * A row's own field (a range bound, the levels). While typed into it keeps the text to itself and applies it only when it
+ * reads as a value, so `p` on the way to `pi` changes nothing. Leaving the field applies the text as it stands, and the row
+ * then says what is wrong with it; a field that `reverts` goes back to its last value instead. Escape restores the
+ * value it had when focused.
+ */
+const DraftField = ({ value, accepts, commit, reverts, ...rest }: { value: string; accepts: (text: string) => boolean; commit: (text: string) => void; reverts?: boolean } & Omit<InputHTMLAttributes<HTMLInputElement>, 'value' | 'onChange' | 'onFocus' | 'onBlur' | 'onKeyDown'>): ReactElement => {
+  const [draft, setDraft] = React.useState<string | null>(null)
+  const initial = React.useRef(value)
+  const cancelled = React.useRef(false)
+  return (
     <input
+      spellCheck={false}
+      autoComplete="off"
+      {...rest}
+      value={draft ?? value}
+      onFocus={() => { initial.current = value }}
+      onChange={(event) => {
+        const text = event.target.value
+        setDraft(text)
+        if (accepts(text)) commit(text)
+      }}
+      onBlur={(event) => {
+        const text = event.currentTarget.value
+        setDraft(null)
+        if (cancelled.current) cancelled.current = false
+        else if (draft !== null && text !== value && !reverts) commit(text)
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') event.currentTarget.blur()
+        else if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          cancelled.current = true
+          if (value !== initial.current) commit(initial.current)
+          event.currentTarget.blur()
+        }
+      }}
+    />
+  )
+}
+
+/** `a = 1.5`: a definition that shows its value as it stands, unlike `a = 2π`. */
+const PLAIN_NUMBER = /=\s*[-−–+]?\s*[\d.,]+\s*$/
+
+const faulty = (analysis: RowAnalysis | undefined, field: RowField): true | undefined => analysis?.faults?.some((fault) => fault.field === field) || undefined
+
+/** One range row, `from ≤ variable ≤ to`, editing the row's first (`from`, `to`) or second (`from2`, `to2`) range. */
+const Domain = ({ row, analysis, edit, accepts, keys, variable, placeholders }: Pick<RowProps, 'row' | 'analysis' | 'edit' | 'accepts'> & { keys: readonly ['from', 'to'] | readonly ['from2', 'to2']; variable: string; placeholders: readonly [string, string] }): ReactElement => {
+  const field = (key: 'from' | 'to' | 'from2' | 'to2', label: 'range.from' | 'range.to', placeholder: string): ReactElement => (
+    <DraftField
       className="grapher-bound grapher-range-bound"
       value={row[key]}
       placeholder={placeholder}
-      spellCheck={false}
-      autoComplete="off"
       aria-label={uiText(label, { name: variable })}
-      onChange={(event) => {
-        const value = event.target.value
-        edit((current) => ({ ...current, [key]: value }))
-      }}
+      aria-invalid={faulty(analysis, key)}
+      accepts={(text) => accepts(key, text)}
+      commit={(text) => edit((current) => ({ ...current, [key]: text }))}
     />
   )
   return (
@@ -472,27 +608,31 @@ const Domain = ({ row, edit, keys, variable, placeholders }: Pick<RowProps, 'row
   )
 }
 
-const RangeControl = ({ mode, row, analysis, edit }: Pick<RowProps, 'mode' | 'row' | 'analysis' | 'edit'>): ReactElement | null => {
+const RangeControl = ({ mode, row, analysis, edit, accepts }: Pick<RowProps, 'mode' | 'row' | 'analysis' | 'edit' | 'accepts'>): ReactElement | null => {
   if ((analysis?.kind === 'coords' || analysis?.kind === 'psurface') && analysis.over) {
-    const view = viewOf(mode)
-    const ranges = view.canvas === 'space' ? view.ranges ?? {} : {}
+    const ranges = row.system && takesSystems(mode) ? SYSTEMS[row.system].ranges : {}
     const [u, v] = analysis.over
     return (
       <>
-        <Domain row={row} edit={edit} keys={['from', 'to']} variable={u} placeholders={ranges[u] ?? ['0', '2π']} />
-        <Domain row={row} edit={edit} keys={['from2', 'to2']} variable={v} placeholders={ranges[v] ?? ['0', '2π']} />
+        <Domain row={row} analysis={analysis} edit={edit} accepts={accepts} keys={['from', 'to']} variable={u} placeholders={ranges[u] ?? ['0', '2π']} />
+        <Domain row={row} analysis={analysis} edit={edit} accepts={accepts} keys={['from2', 'to2']} variable={v} placeholders={ranges[v] ?? ['0', '2π']} />
       </>
     )
   }
   if (analysis?.kind !== 'polar' && analysis?.kind !== 'curve' && analysis?.kind !== 'curve3') return null
-  return <Domain row={row} edit={edit} keys={['from', 'to']} variable={rangeVariable(analysis.kind)} placeholders={['0', '2π']} />
+  return <Domain row={row} analysis={analysis} edit={edit} accepts={accepts} keys={['from', 'to']} variable={rangeVariable(analysis.kind)} placeholders={['0', '2π']} />
 }
 
 /** A row option that is on or off, as a compact chip under the row. */
-/** The row with its arrows flowing or still; a still field carries no `flow` at all, like a row of an older file. */
+/** The row flowing or still; a still field carries no `flow` at all, like a row of an older file, but remembers its speed. */
 function withFlow(row: Row, flow: boolean): Row {
   const { flow: _, ...rest } = row
   return flow ? { ...rest, flow: true } : rest
+}
+
+function withFlowSpeed(row: Row, speed: number): Row {
+  const { flowSpeed: _, ...rest } = row
+  return speed === 1 ? rest : { ...rest, flowSpeed: speed }
 }
 
 const OptionToggle = ({ label, checked, onChange }: { label: string; checked: boolean; onChange: (checked: boolean) => void }): ReactElement => (
@@ -503,65 +643,117 @@ const OptionToggle = ({ label, checked, onChange }: { label: string; checked: bo
 )
 
 /** How many level curves a row draws (at most this many round levels in view) or the step between them, which takes over when set. */
-const LevelsControl = ({ row, edit }: Pick<RowProps, 'row' | 'edit'>): ReactElement => {
+const LevelsControl = ({ row, analysis, edit, accepts }: Pick<RowProps, 'row' | 'analysis' | 'edit' | 'accepts'>): ReactElement => {
   const stepped = Boolean(row.step?.trim())
   return (
     <div className="grapher-domain">
-      <input
+      <DraftField
         className="grapher-bound grapher-levels-count"
         type="number"
         min={1}
         max={MAX_LEVELS}
         step={1}
-        value={row.levels ?? DEFAULT_LEVELS}
+        value={String(row.levels ?? DEFAULT_LEVELS)}
         disabled={stepped}
         aria-label={uiText('levels.count')}
-        onChange={(event) => {
-          const value = Number(event.target.value)
-          if (Number.isInteger(value) && value >= 1 && value <= MAX_LEVELS) edit((current) => ({ ...current, levels: value }))
-        }}
+        reverts
+        accepts={(text) => text.trim() !== '' && Number.isInteger(Number(text)) && Number(text) >= 1 && Number(text) <= MAX_LEVELS}
+        commit={(text) => edit((current) => ({ ...current, levels: Number(text) }))}
       />
       <span className="grapher-domain-variable">{uiText('levels.unit')}</span>
-      <input
+      <DraftField
         className="grapher-bound grapher-range-bound"
         value={row.step ?? ''}
         placeholder={uiText('levels.auto')}
-        spellCheck={false}
-        autoComplete="off"
         aria-label={uiText('levels.step')}
-        onChange={(event) => {
-          const value = event.target.value
-          edit((current) => ({ ...current, step: value }))
-        }}
+        aria-invalid={faulty(analysis, 'step')}
+        accepts={(text) => accepts('step', text)}
+        commit={(text) => edit((current) => ({ ...current, step: text }))}
       />
       <span className="grapher-domain-variable">{uiText('levels.stepUnit')}</span>
     </div>
   )
 }
 
-const Details = (props: RowProps): ReactElement | null => {
+/** What is wrong, one message per line, with a button per undefined name that adds its slider. */
+const ErrorLines = ({ messages, missing, addSlider, children }: { messages: string[]; missing: string[]; children?: ReactNode } & Pick<RowProps, 'addSlider'>): ReactElement => (
+  <div className="grapher-error" role="status">
+    {messages.map((message) => <span key={message}>{message}</span>)}
+    {missing.length || children ? (
+      <span className="grapher-chips">
+        {children}
+        {missing.map((name) => (
+          <button key={name} type="button" className="grapher-chip" onClick={() => addSlider(name)}>
+            <Slider />
+            {uiText('row.addSlider', { name })}
+          </button>
+        ))}
+      </span>
+    ) : null}
+  </div>
+)
+
+const RowErrors = ({ errors, addSlider, children }: { errors: readonly RowError[]; children?: ReactNode } & Pick<RowProps, 'addSlider'>): ReactElement | null => (errors.length ? (
+  <ErrorLines
+    messages={[...new Set(errors.map((error) => uiText(error.key, { name: error.param })))]}
+    missing={[...new Set(errors.flatMap((error) => error.missing))]}
+    addSlider={addSlider}
+  >
+    {children}
+  </ErrorLines>
+) : null)
+
+const coordinatesName = (system: System | undefined): string => uiText(`coords.${system ?? 'xyz'}`)
+
+/** Buttons that read a row in the coordinates it would be understood in. */
+const ReadAs = ({ readsIn, setSystem }: Pick<RowProps, 'readsIn' | 'setSystem'>): ReactElement[] => readsIn.map((system) => (
+  <button key={system ?? 'xyz'} type="button" className="grapher-chip" onClick={() => setSystem(system)}>
+    {uiText('coords.readAs', { name: coordinatesName(system) })}
+  </button>
+))
+
+const NOT_IN_COORDINATES = new Set(['param', 'definition', 'value', 'function'])
+
+/** At the end of a 3D row: the letters of its coordinates; a click picks others. x, y, z only show while the row is pointed at. */
+const CoordinatesTag = ({ row, setSystem, trailing }: Pick<RowProps, 'row' | 'setSystem' | 'trailing'>): ReactElement => {
+  const label = uiText('coords.tag', { name: coordinatesName(row.system) })
+  const open = (event: MouseEvent<HTMLButtonElement>): void => {
+    const items = [undefined, ...SYSTEM_IDS].map((system): UiMenuItem => ({
+      id: system ?? 'xyz',
+      type: 'radio',
+      checked: row.system === system,
+      label: coordinatesName(system),
+      onSelect: () => setSystem(system)
+    }))
+    void api.ui.openMenu(items, { anchor: event.currentTarget }).catch(() => {})
+  }
+  return (
+    <button type="button" className="grapher-coordinates" data-quiet={(!row.system && !trailing) || undefined} aria-haspopup="menu" aria-label={label} {...api.ui.tooltip(label)} onMouseDown={(event) => event.preventDefault()} onClick={open}>
+      {row.system ? SYSTEMS[row.system].tag : XYZ.tag}
+    </button>
+  )
+}
+
+const Details = (props: RowProps & { typing: boolean }): ReactElement | null => {
   const { analysis, row } = props
   if (!analysis || !row.text.trim()) return null
-  switch (analysis.kind) {
-    case 'error': {
-      const error = analysis.error
-      if (!error) return null
-      return (
-        <div className="grapher-error" role="status">
-          <span>{uiText(error.key, { name: error.param })}</span>
-          {error.missing.length ? (
-            <span className="grapher-chips">
-              {error.missing.map((name) => (
-                <button key={name} type="button" className="grapher-chip" onClick={() => props.addSlider(name)}>
-                  <Slider />
-                  {uiText('row.addSlider', { name })}
-                </button>
-              ))}
-            </span>
-          ) : null}
-        </div>
-      )
-    }
+  if (analysis.kind === 'error') return analysis.error && !props.typing ? (
+    <RowErrors errors={[analysis.error]} addSlider={props.addSlider}>
+      {props.readsIn.length ? <ReadAs readsIn={props.readsIn} setSystem={props.setSystem} /> : null}
+    </RowErrors>
+  ) : null
+  return (
+    <>
+      <RowControls {...props} />
+      <RowErrors errors={analysis.faults ?? []} addSlider={props.addSlider} />
+    </>
+  )
+}
+
+/** The value or the fields of a row that is drawn or evaluated. */
+const RowControls = (props: RowProps): ReactElement | null => {
+  const { analysis, row } = props
+  switch (analysis?.kind) {
     case 'value':
     case 'integral':
     case 'volume':
@@ -586,7 +778,15 @@ const Details = (props: RowProps): ReactElement | null => {
       return <div className="grapher-value">= {formatComplex(re, im, 6)} = {formatPolar(re, im, 6)}</div>
     }
     case 'param':
-      return analysis.slider ? <SliderControl {...props} /> : <div className="grapher-value">= {formatNumber(analysis.value ?? Number.NaN, 8)}</div>
+      if (analysis.slider) {
+        return (
+          <>
+            {PLAIN_NUMBER.test(row.text) ? null : <div className="grapher-value">= {formatNumber(analysis.value ?? Number.NaN, 8)}</div>}
+            <SliderControl {...props} />
+          </>
+        )
+      }
+      return <div className="grapher-value">= {formatNumber(analysis.value ?? Number.NaN, 8)}</div>
     case 'polar':
     case 'curve':
     case 'curve3':
@@ -596,7 +796,7 @@ const Details = (props: RowProps): ReactElement | null => {
     case 'contour':
       return (
         <>
-          <LevelsControl row={row} edit={props.edit} />
+          <LevelsControl row={row} analysis={analysis} edit={props.edit} accepts={props.accepts} />
           <div className="grapher-options">
             <OptionToggle label={uiText('levels.labels')} checked={row.labels !== false} onChange={(checked) => props.edit((current) => ({ ...current, labels: checked }))} />
           </div>
@@ -609,7 +809,7 @@ const Details = (props: RowProps): ReactElement | null => {
           <div className="grapher-options">
             <OptionToggle label={uiText('levels.floor')} checked={row.floor === true} onChange={(checked) => props.edit((current) => ({ ...current, floor: checked }))} />
           </div>
-          {row.floor ? <LevelsControl row={row} edit={props.edit} /> : null}
+          {row.floor ? <LevelsControl row={row} analysis={analysis} edit={props.edit} accepts={props.accepts} /> : null}
         </>
       )
     case 'table':
@@ -625,6 +825,15 @@ const Details = (props: RowProps): ReactElement | null => {
         <div className="grapher-options">
           <OptionToggle label={uiText('row.magnitude')} checked={row.magnitude !== false} onChange={(checked) => props.edit((current) => ({ ...current, magnitude: checked }))} />
           <OptionToggle label={uiText('row.flow')} checked={row.flow === true} onChange={(checked) => props.edit((current) => withFlow(current, checked))} />
+          {row.flow ? (
+            <div className="grapher-units" role="radiogroup" aria-label={uiText('row.flowSpeed')}>
+              {FLOW_SPEEDS.map((speed) => (
+                <button key={speed} type="button" role="radio" aria-checked={(row.flowSpeed ?? 1) === speed} className={`grapher-unit${(row.flowSpeed ?? 1) === speed ? ' active' : ''}`} aria-label={uiText('slider.speedValue', { speed })} title={uiText('slider.speedValue', { speed })} onClick={() => props.edit((current) => withFlowSpeed(current, speed))}>
+                  {speedText(speed)}
+                </button>
+              ))}
+            </div>
+          ) : null}
         </div>
       )
     default:
@@ -641,6 +850,7 @@ const CELL_WINDOW = 48
 const TableGrid = ({ row, index: rowIndex, analysis, edit, addSlider }: Pick<RowProps, 'row' | 'index' | 'analysis' | 'edit' | 'addSlider'>): ReactElement | null => {
   const gridRef = React.useRef<HTMLDivElement>(null)
   const [scrolled, setScrolled] = React.useState(0)
+  const { typing, typed, settle } = useTyping()
   const [notice, setNotice] = React.useState<string | null>(() => {
     const note = pendingNotice.get(row.id) ?? null
     pendingNotice.delete(row.id)
@@ -724,7 +934,11 @@ const TableGrid = ({ row, index: rowIndex, analysis, edit, addSlider }: Pick<Row
             inputMode="decimal"
             aria-label={uiText('table.cell', { name: table.head[column] || (column === 0 ? 'x' : 'y'), index: at + 1 })}
             aria-invalid={bad.has(2 * at + column) || undefined}
-            onChange={(event) => setCell(at, column as 0 | 1, event.target.value)}
+            onChange={(event) => {
+              typed(event.target)
+              setCell(at, column as 0 | 1, event.target.value)
+            }}
+            onBlur={settle}
             onPaste={onPaste(at, column as 0 | 1)}
             onKeyDown={onKeyDown(at, column as 0 | 1)}
           />
@@ -736,20 +950,8 @@ const TableGrid = ({ row, index: rowIndex, analysis, edit, addSlider }: Pick<Row
         <OptionToggle label={uiText('table.connect')} checked={row.connect === true} onChange={(checked) => edit((current) => ({ ...current, connect: checked }))} />
         <span className="grapher-value">{uiText('table.points', { count: points })}</span>
       </div>
-      {bad.size ? (
-        <div className="grapher-error" role="status">
-          <span>{uiText('table.bad', { count: bad.size })}</span>
-          {missing.length ? (
-            <span className="grapher-chips">
-              {missing.map((name) => (
-                <button key={name} type="button" className="grapher-chip" onClick={() => addSlider(name)}>
-                  <Slider />
-                  {uiText('row.addSlider', { name })}
-                </button>
-              ))}
-            </span>
-          ) : null}
-        </div>
+      {bad.size && !typing ? (
+        <ErrorLines messages={[uiText('table.bad', { count: bad.size })]} missing={missing} addSlider={addSlider} />
       ) : null}
       {notice ? <div className="grapher-notice" role="status">{notice}</div> : null}
     </>
@@ -760,6 +962,7 @@ const ExpressionRow = (props: RowProps): ReactElement => {
   const { mode, row, index, trailing, analysis, edit } = props
   const inputRef = React.useRef<HTMLInputElement>(null)
   const [editing, setEditing] = React.useState(false)
+  const { typing, typed, settle } = useTyping()
   React.useEffect(() => {
     if (pendingFocus !== row.id) return
     pendingFocus = null
@@ -771,7 +974,8 @@ const ExpressionRow = (props: RowProps): ReactElement => {
   })
   const drawn = analysis ? DRAWN.has(analysis.kind) : false
   const typeset = !editing && row.text.trim() !== ''
-  const error = analysis?.kind === 'error' && analysis.error ? uiText(analysis.error.key, { name: analysis.error.param }) : null
+  const wrong = analysis?.kind === 'error' ? (typing ? undefined : analysis.error) : analysis?.faults?.find((fault) => fault.field !== 'step')
+  const error = wrong ? uiText(wrong.key, { name: wrong.param }) : null
   const color = paletteCssValue(row.color)
   /** The row's menu, from its menu button or a right-click: Bookmark, Change colour (a flyout of the palette) and Delete. */
   const openMenu = (event: MouseEvent<HTMLElement>, anchored = false): void => {
@@ -853,30 +1057,37 @@ const ExpressionRow = (props: RowProps): ReactElement => {
       </div>
       <div className="grapher-row-main">
         {row.table ? <TableGrid row={row} index={index} analysis={analysis} edit={edit} addSlider={props.addSlider} /> : (<>
+        <div className="grapher-line">
         <div className="grapher-field" data-typeset={typeset || undefined}>
-        {typeset ? <div className="grapher-typeset"><MathText text={row.text} otherwise={uiText('math.otherwise')} axes={INTEGRAL_AXES[props.mode]} /></div> : null}
+        {typeset ? <div className="grapher-typeset"><MathText text={row.text} otherwise={uiText('math.otherwise')} axes={row.system && takesSystems(mode) ? SYSTEMS[row.system].axes : undefined} /></div> : null}
         <input
           ref={inputRef}
           data-row-input=""
           className="grapher-input"
           value={row.text}
-          placeholder={trailing ? viewOf(mode).placeholder : ''}
+          placeholder={trailing ? (row.system && takesSystems(mode) ? SYSTEMS[row.system].placeholder : viewOf(mode).placeholder) : ''}
           spellCheck={false}
           autoComplete="off"
           aria-label={uiText('row.input', { index: index + 1 })}
-          aria-invalid={analysis?.kind === 'error' || undefined}
+          aria-invalid={(analysis?.kind === 'error' && !typing) || undefined}
           onChange={(event) => {
+            typed(event.target)
             const text = event.target.value
             edit((current) => ({ ...current, text }))
           }}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
           onFocus={() => setEditing(true)}
-          onBlur={() => setEditing(false)}
+          onBlur={() => {
+            setEditing(false)
+            settle()
+          }}
           onContextMenu={trailing ? undefined : openMenu}
         />
         </div>
-        <Details {...props} />
+        {takesSystems(mode) && !(analysis && NOT_IN_COORDINATES.has(analysis.kind)) ? <CoordinatesTag row={row} setSystem={props.setSystem} trailing={trailing} /> : null}
+        </div>
+        <Details {...props} typing={typing} />
         </>)}
       </div>
       {trailing ? (
@@ -930,9 +1141,25 @@ export const Sidebar = (): ReactElement => {
   const editRow = (id: string) => (change: (row: Row) => Row): void => {
     store.updateRows(active, mode, (current) => current.map((row) => (row.id === id ? change(row) : row)))
   }
+  // A field that was already wrong, such as the other bound, does not keep this one from being read.
+  const accepts = (index: number) => (field: RowField, text: string): boolean => {
+    const before = analyses[index]?.faults ?? []
+    const after = engine?.analyze(mode, rows.map((row, at) => (at === index ? { ...row, [field]: text } : row)))[index]?.faults ?? []
+    return after.every((fault) => fault.field !== field && before.some((known) => known.field === fault.field))
+  }
+  // An expression of the 3D view that does not read as it stands may read in other coordinates.
+  const readable = React.useMemo(() => rows.map((row, index): readonly (System | undefined)[] => {
+    if (!engine || !takesSystems(graph.mode) || row.table || analyses[index]?.kind !== 'error') return []
+    // ρ is the letter of spherical coordinates; cylindrical ones only read it as another spelling.
+    const systems: readonly System[] = namesRead(row.text).has('ρ') ? ['spherical', 'cylindrical'] : SYSTEM_IDS
+    return [undefined, ...systems].filter((system) => system !== row.system && DRAWN.has(engine.analyze(graph.mode, rows.map((entry, at) => (at === index ? withSystem(entry, system) : entry)))[index].kind))
+  }), [engine, graph.mode, rows, analyses])
+  const setSystem = (index: number) => (system: System | undefined): void => {
+    store.updateRows(active, mode, (current) => current.map((row, at) => (at === index || (at === index + 1 && at === current.length - 1 && !filled(row)) ? withSystem(row, system) : row)))
+  }
   const insertAfter = (index: number) => (): void => {
     store.updateRows(active, mode, (current) => {
-      const row = createRow(current)
+      const row = createRow(current, '', { system: nextSystem(current.slice(0, index + 1)) })
       pendingFocus = row.id
       return [...current.slice(0, index + 1), row, ...current.slice(index + 1)]
     })
@@ -1042,6 +1269,9 @@ export const Sidebar = (): ReactElement => {
               insertAfter={insertAfter(index)}
               remove={remove(index)}
               addSlider={addSlider}
+              accepts={accepts(index)}
+              readsIn={readable[index] ?? []}
+              setSystem={setSystem(index)}
               dragging={drag?.from === index}
               startDrag={startDrag(index)}
               showBookmarks={showBookmarks}

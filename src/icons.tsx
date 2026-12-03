@@ -190,3 +190,18 @@ export const BookmarkFilled = ({ className }: IconProps): ReactElement => (
     <path d="M0 512V48C0 21.49 21.49 0 48 0h288c26.51 0 48 21.49 48 48v464L192 400 0 512z" />
   </svg>
 )
+
+/** A closed plane curve. */
+export const CurveIcon = (p: IconProps): ReactElement => (
+  <Svg {...p}><path d="M9.828 9.172a4 4 0 1 0 0 5.656a10 10 0 0 0 2.172 -2.828a10 10 0 0 1 2.172 -2.828a4 4 0 1 1 0 5.656a10 10 0 0 1 -2.172 -2.828a10 10 0 0 0 -2.172 -2.828" /></Svg>
+)
+
+/** An upright cylinder: cylindrical coordinates. */
+export const CylinderIcon = (p: IconProps): ReactElement => (
+  <Svg {...p}><ellipse cx="12" cy="5.5" rx="7" ry="2.5" /><path d="M5 5.5v13c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5v-13" /><path d="M12 12l5 -1.5" opacity={0.45} /></Svg>
+)
+
+/** A sphere with its equator and a meridian: spherical coordinates. */
+export const SphericalIcon = (p: IconProps): ReactElement => (
+  <Svg {...p}><circle cx="12" cy="12" r="9" /><ellipse cx="12" cy="12" rx="9" ry="3.2" opacity={0.45} /><ellipse cx="12" cy="12" rx="3.2" ry="9" /></Svg>
+)

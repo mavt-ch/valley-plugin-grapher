@@ -42,7 +42,7 @@
       {
         "id": "plot",
         "path": "runtime/assets/plot.wasm",
-        "sha256": "1024f4923caf4f708c2365e5b0d32235f38ca1777346e48fb161948a5fe04de2",
+        "sha256": "fae72bcc81c0366aa52b06232a0b5a6f441f58c928d5551a4085d1f5f5967273",
         "target": "ui",
         "memoryPagesMax": 512,
         "exports": [

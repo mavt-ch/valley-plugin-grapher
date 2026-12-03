@@ -27,8 +27,9 @@
 //! four sides are strips between them; every face is clipped to the cube and shaded like a surface, so the solid is
 //! ordered back to front with whatever else the sheet draws. Its edges are drawn as curves so the faces read apart.
 //!
-//! A flowing vector field moves each arrow from its lattice point along the field for one cycle of the sheet's time and
-//! starts it again, each arrow at its own point of the cycle and growing from and shrinking to nothing at the ends.
+//! A flowing vector field adds the ways of particles that run along it in real time, traced once per cube and kept while
+//! orbiting. Each of their points says how near it is and whether a face lies in front of it, read from a coarse depth
+//! buffer of the frame's faces, so the canvas can move the particles over the finished frame and still hide them.
 //!
 //! Records: `[kind, row or axis, shade or value, count]`, then `count` screen points `[x, y]`.
 
@@ -38,8 +39,8 @@ use crate::complex::{self, C64, CExpr, CUserFn};
 use crate::eval::{Expr, UserFn, eval};
 use std::collections::HashMap;
 
-use crate::sample::{FLOW_REACH, drift, flow_phase, flow_size, level_values, nice, percentile};
-use crate::sheet::{Axis3, Face, Height, Levels, Mesh, Plot, Sheet, Span, System, T, X, Y, Z};
+use crate::sample::{STREAM_CAP, STREAM_LEAST, STREAM_SPEED, level_values, nice, percentile, scatter, stream};
+use crate::sheet::{Axis3, Face, Height, Levels, Mesh, Plot, Sheet, Span, Streams, System, T, X, Y, Z};
 
 pub const POLYGON: f64 = 0.0;
 pub const SEGMENT: f64 = 1.0;
@@ -52,6 +53,9 @@ pub const ARROW: f64 = 4.0;
 pub const CONTOUR: f64 = 5.0;
 /// A single vector, such as the normal of a tangent plane: tail and head, drawn bolder than a field's arrows.
 pub const VECTOR: f64 = 6.0;
+/// The way of one particle of a flowing vector field, after every item: the value is its own start in the cycle, and each
+/// point is two pairs, its place on screen and then the relative magnitude and its nearness in (0, 1], negative behind a face.
+pub const STREAM: f64 = 7.0;
 pub const BOX: f64 = 10.0;
 pub const GRID: f64 = 11.0;
 pub const GRID_MAJOR: f64 = 12.0;
@@ -67,6 +71,11 @@ const IMPLICIT_CELLS: usize = 40;
 const FIELD_CELLS: usize = 7;
 /// The share of a lattice cell's edge the longest arrow spans.
 const FIELD_REACH: f64 = 0.8;
+/// Streams per axis of a flowing 3D field, and the edge of a cell of the depth buffer that hides them, in pixels.
+const STREAM_CELLS: usize = 8;
+/// Cells a particle crosses in a second at the reference magnitude: larger cells than the plane's, and it is seen from afar.
+const SPACE_SPEED: f64 = 1.35 * STREAM_SPEED;
+const DEPTH_CELL: f64 = 3.0;
 /// Half the edge of a tangent plane's square patch and the length of its normal, as shares of the cube's half edge, so
 /// both keep their size on screen while zooming.
 const PATCH: f64 = 0.35;
@@ -163,7 +172,8 @@ struct Item {
     row: f64,
     shade: f64,
     depth: f64,
-    points: Vec<(f64, f64)>,
+    /// Screen x, screen y and depth.
+    points: Vec<(f64, f64, f64)>,
 }
 
 #[derive(Default)]
@@ -228,8 +238,29 @@ fn clip_segment(a: Vec3, b: Vec3, range: f64) -> Option<(Vec3, Vec3)> {
     Some((lerp(a, b, t0), lerp(a, b, t1)))
 }
 
+/// How closely a sign change is looked at before it counts as a jump.
+const JUMP_HALVINGS: usize = 16;
+
 /// The corner pairs of the twelve edges of a grid cell; corner `c` sits at +1 along x, y, z for bits 0, 1, 2.
 const CELL_EDGES: [(usize, usize); 12] = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
+
+/// Whether a sign change between two points is a zero rather than a jump: halving the interval around it brings the
+/// values at its ends closer together.
+fn continuous(value: &mut impl FnMut(Vec3) -> f64, mut a: (Vec3, f64), mut b: (Vec3, f64)) -> bool {
+    let apart = (a.1 - b.1).abs();
+    for _ in 0..JUMP_HALVINGS {
+        let middle = lerp(a.0, b.0, 0.5);
+        let found = value(middle);
+        if !found.is_finite() {
+            return false;
+        }
+        if (found < 0.0) == (a.1 < 0.0) { a = (middle, found) } else { b = (middle, found) }
+        if (a.1 - b.1).abs() <= apart * 0.5 {
+            return true;
+        }
+    }
+    false
+}
 
 /// The zero set of `field` inside the cube [-range, range]³ as quads in world coordinates with their normals.
 fn implicit_mesh(env: &mut [f64], functions: &[UserFn], field: &Expr, range: f64) -> Vec<Face> {
@@ -278,6 +309,10 @@ fn implicit_mesh(env: &mut [f64], functions: &[UserFn], field: &Expr, range: f64
                         continue;
                     }
                     let crossing = lerp(pa, pb, va / (va - vb));
+                    // A jump, such as an angle's from 2π back to 0, keeps its size however closely it is looked at.
+                    if !continuous(&mut value, (pa, va), (pb, vb)) {
+                        continue;
+                    }
                     // At a pole |F| grows towards the crossing instead of vanishing there.
                     if value(crossing).abs() > va.abs() + vb.abs() {
                         continue;
@@ -339,7 +374,7 @@ struct Scene<'a> {
     cenv: &'a mut [C64],
     cfunctions: &'a [CUserFn],
     meshes: &'a mut HashMap<usize, Mesh>,
-    time: f64,
+    streams: &'a mut HashMap<usize, Streams>,
     items: Vec<Item>,
 }
 
@@ -453,11 +488,12 @@ impl Scene<'_> {
     }
 
     /// `(x(u, v), y(u, v), z(u, v))` over the rectangle `u` × `v` of parameter values, clipped to the cube on every axis.
-    fn param_surface(&mut self, row: f64, (x, y, z): (&Expr, &Expr, &Expr), u: (f64, f64), v: (f64, f64), slots: [usize; 2]) {
+    fn param_surface(&mut self, row: f64, (x, y, z): (&Expr, &Expr, &Expr), u: (f64, f64), v: (f64, f64), slots: [usize; 2], system: Option<System>) {
         let grid = self.sample_grid(u, v, |scene, a, b| {
             scene.env[slots[0]] = a;
             scene.env[slots[1]] = b;
-            [eval(x, scene.env, scene.functions), eval(y, scene.env, scene.functions), eval(z, scene.env, scene.functions)]
+            let point = [eval(x, scene.env, scene.functions), eval(y, scene.env, scene.functions), eval(z, scene.env, scene.functions)];
+            system.map_or(point, |system| system.cartesian(point))
         });
         self.mesh(row, &grid, &[0, 1, 2], None);
     }
@@ -546,7 +582,7 @@ impl Scene<'_> {
         }
     }
 
-    fn curve(&mut self, row: f64, (x, y, z): (&Expr, &Expr, &Expr), from: f64, to: f64) {
+    fn curve(&mut self, row: f64, (x, y, z): (&Expr, &Expr, &Expr), from: f64, to: f64, system: Option<System>) {
         let span = to - from;
         if !span.is_finite() || span == 0.0 {
             return;
@@ -556,6 +592,7 @@ impl Scene<'_> {
         for k in 0..=n {
             self.env[T] = from + span * (k as f64 / n as f64);
             let p = [eval(x, self.env, self.functions), eval(y, self.env, self.functions), eval(z, self.env, self.functions)];
+            let p = system.map_or(p, |system| system.cartesian(p));
             let finite = p.iter().all(|v| v.is_finite());
             if let (Some(a), true) = (previous, finite)
                 && let Some((a, b)) = clip_segment(a, p, self.camera.range)
@@ -567,7 +604,7 @@ impl Scene<'_> {
     }
 
     /// `F(x, y, z) = (P, Q, R)`: one centred arrow per lattice cell, scaled to the field's magnitudes in the cube.
-    fn field(&mut self, row: f64, (p, q, r): (&Expr, &Expr, &Expr), flow: bool) {
+    fn field(&mut self, row: usize, (p, q, r): (&Expr, &Expr, &Expr), flow: bool) {
         let range = self.camera.range;
         let edge = 2.0 * range / FIELD_CELLS as f64;
         let at = |i: usize| -range + edge * (i as f64 + 0.5);
@@ -587,35 +624,40 @@ impl Scene<'_> {
         }
         let mut magnitudes: Vec<f64> = arrows.iter().map(|arrow| arrow.2).collect();
         let Some(reference) = percentile(&mut magnitudes, 0.9) else { return };
-        let lattice = arrows;
-        let mut arrows = Vec::with_capacity(lattice.len());
-        for (index, (point, unit, magnitude)) in lattice.into_iter().enumerate() {
-            if !flow {
-                arrows.push((point, unit, magnitude, 1.0));
-                continue;
-            }
-            let phase = flow_phase(self.time, &[row as i64, index as i64]);
-            let value = |scene: &mut Self, at: Vec3| -> Option<(Vec3, f64)> {
-                (scene.env[X], scene.env[Y], scene.env[Z]) = (at[0], at[1], at[2]);
-                let value = [eval(p, scene.env, scene.functions), eval(q, scene.env, scene.functions), eval(r, scene.env, scene.functions)];
-                let size = dot(value, value).sqrt();
-                (size.is_finite() && size > 0.0).then_some((value, size))
-            };
-            // The reference magnitude crosses FLOW_REACH cells per cycle; stronger arrows are no faster.
-            let Some(at) = drift(point, phase, |at| value(self, at).map(|(value, size)| value.map(|v| v * FLOW_REACH * edge * (size / reference).min(1.0) / size))) else { continue };
-            if at.iter().any(|v| v.abs() > range) {
-                continue;
-            }
-            if let Some((value, size)) = value(self, at) {
-                arrows.push((at, value.map(|v| v / size), size, flow_size(phase)));
-            }
-        }
-        for (point, unit, magnitude, grown) in arrows {
+        for (point, unit, magnitude) in arrows {
             let relative = (magnitude / reference).min(1.0);
-            let half = 0.5 * FIELD_REACH * edge * relative * grown;
+            let half = 0.5 * FIELD_REACH * edge * relative;
             let reach = unit.map(|v| v * half);
-            self.push(ARROW, row, relative, &[sub(point, reach), [point[0] + reach[0], point[1] + reach[1], point[2] + reach[2]]]);
+            self.push(ARROW, row as f64, relative, &[sub(point, reach), [point[0] + reach[0], point[1] + reach[1], point[2] + reach[2]]]);
         }
+        if !flow || self.streams.get(&row).is_some_and(|streams| streams.range == range) {
+            return;
+        }
+        let edge = 2.0 * range / STREAM_CELLS as f64;
+        let mut ways = Vec::with_capacity(STREAM_CELLS.pow(3));
+        for index in 0..STREAM_CELLS.pow(3) {
+            let cell = [index % STREAM_CELLS, index / STREAM_CELLS % STREAM_CELLS, index / STREAM_CELLS.pow(2)];
+            let chance = |salt: i64| scatter(&[row as i64, index as i64, salt]);
+            let start: Vec3 = std::array::from_fn(|axis| -range + edge * (cell[axis] as f64 + chance(axis as i64)));
+            let points = stream(start, |at| {
+                if at.iter().any(|v| v.abs() > range) {
+                    return None;
+                }
+                (self.env[X], self.env[Y], self.env[Z]) = (at[0], at[1], at[2]);
+                let value = [eval(p, self.env, self.functions), eval(q, self.env, self.functions), eval(r, self.env, self.functions)];
+                let magnitude = dot(value, value).sqrt();
+                if !(magnitude.is_finite() && magnitude > 0.0) {
+                    return None;
+                }
+                let relative = magnitude / reference;
+                let pace = SPACE_SPEED * edge * relative.min(STREAM_CAP) / magnitude;
+                Some((value.map(|v| v * pace), relative.min(1.0)))
+            });
+            if points.len() >= STREAM_LEAST {
+                ways.push((chance(3), points));
+            }
+        }
+        self.streams.insert(row, Streams { range, ways });
     }
 
     /// The solid of a double or triple integral: the first coordinate over `u`, the second between `v` at that value, the
@@ -625,7 +667,10 @@ impl Scene<'_> {
         let n = SOLID_CELLS;
         let stride = n + 1;
         let place = |c: Vec3| system.map_or(c, |system| system.cartesian(c));
+        // The innermost variable runs along a straight line in x, y, z and r, φ, z; the polar angle runs along an arc.
+        let steps = if system == Some(System::Spherical) { n } else { 1 };
         let (mut bottom, mut top) = (Vec::with_capacity(stride * stride), Vec::with_capacity(stride * stride));
+        let mut columns = Vec::with_capacity(stride * stride);
         for i in 0..=n {
             let first = u.0 + (u.1 - u.0) * i as f64 / n as f64;
             self.env[slots[0]] = first;
@@ -642,15 +687,24 @@ impl Scene<'_> {
                 let both = if low.is_finite() && high.is_finite() { 0.0 } else { f64::NAN };
                 bottom.push(place([first, second, low + both]));
                 top.push(place([first, second, high + both]));
+                columns.push([first, second, low + both, high + both]);
             }
         }
         let at = |i: usize, j: usize| i * stride + j;
+        let between = |column: usize, step: usize| {
+            let [first, second, low, high]: [f64; 4] = columns[column];
+            place([first, second, if step == steps { high } else { low + (high - low) * step as f64 / steps as f64 }])
+        };
         let face = |scene: &mut Self, quad: [Vec3; 4]| {
             if quad.iter().any(|p| p.iter().any(|value| !value.is_finite())) {
                 return;
             }
             // A face without area (a side at r = 0, a cell at the pole of a ball) is left out.
-            let Some(normal) = normalize(cross(sub(quad[2], quad[0]), sub(quad[3], quad[1]))).filter(|normal| normal.iter().all(|value| value.is_finite())) else { return };
+            let area = cross(sub(quad[2], quad[0]), sub(quad[3], quad[1]));
+            if dot(area, area) <= (range * 1e-7).powi(4) {
+                return;
+            }
+            let Some(normal) = normalize(area).filter(|normal| normal.iter().all(|value| value.is_finite())) else { return };
             let clipped = clip_cube(&quad, &[0, 1, 2], range);
             if clipped.len() >= 3 {
                 let shade = scene.shade(Some(normal));
@@ -677,11 +731,13 @@ impl Scene<'_> {
         for (k, first) in rim.iter().enumerate() {
             let second = rim[(k + 1) % rim.len()];
             let (a, b) = (at(first.0, first.1), at(second.0, second.1));
-            face(self, [bottom[a], bottom[b], top[b], top[a]]);
+            for step in 0..steps {
+                face(self, [between(a, step), between(b, step), between(b, step + 1), between(a, step + 1)]);
+            }
             edge(self, top[a], top[b]);
             edge(self, bottom[a], bottom[b]);
             if k % n == 0 {
-                edge(self, bottom[a], top[a]);
+                (0..steps).for_each(|step| edge(self, between(a, step), between(a, step + 1)));
             }
         }
     }
@@ -735,7 +791,7 @@ impl Scene<'_> {
     fn push(&mut self, kind: f64, row: f64, shade: f64, points: &[Vec3]) {
         let projected: Vec<(f64, f64, f64)> = points.iter().map(|p| self.projector.screen(*p)).collect();
         let depth = projected.iter().map(|p| p.2).sum::<f64>() / projected.len() as f64;
-        self.items.push(Item { kind, row, shade, depth, points: projected.into_iter().map(|p| (p.0, p.1)).collect() });
+        self.items.push(Item { kind, row, shade, depth, points: projected });
     }
 }
 
@@ -788,6 +844,65 @@ fn frame(out: &mut Records, camera: &Camera, projector: &Projector) {
     }
 }
 
+/// The nearest face in each cell of the frame.
+struct DepthBuffer {
+    columns: usize,
+    rows: usize,
+    depth: Vec<f64>,
+    /// How much nearer a face has to be to cover a point: a particle on a surface stays in sight.
+    slack: f64,
+}
+
+impl DepthBuffer {
+    fn new(camera: &Camera, items: &[Item]) -> Self {
+        let (columns, rows) = ((camera.width / DEPTH_CELL).ceil() as usize + 1, (camera.height / DEPTH_CELL).ceil() as usize + 1);
+        let mut buffer = Self { columns, rows, depth: vec![f64::NEG_INFINITY; columns * rows], slack: camera.range * 0.02 };
+        for item in items.iter().filter(|item| item.kind == POLYGON || item.kind == HUE_POLYGON) {
+            for k in 1..item.points.len().saturating_sub(1) {
+                buffer.triangle(item.points[0], item.points[k], item.points[k + 1]);
+            }
+            // A face smaller than a cell may miss every cell's centre.
+            for point in &item.points {
+                if let Some(index) = buffer.index(point.0, point.1) {
+                    buffer.depth[index] = buffer.depth[index].max(point.2);
+                }
+            }
+        }
+        buffer
+    }
+
+    fn index(&self, x: f64, y: f64) -> Option<usize> {
+        let (i, j) = (x / DEPTH_CELL, y / DEPTH_CELL);
+        (i >= 0.0 && j >= 0.0 && (i as usize) < self.columns && (j as usize) < self.rows).then(|| j as usize * self.columns + i as usize)
+    }
+
+    fn triangle(&mut self, a: (f64, f64, f64), b: (f64, f64, f64), c: (f64, f64, f64)) {
+        let area = (b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1);
+        if area == 0.0 || !area.is_finite() {
+            return;
+        }
+        let cells = |lo: f64, hi: f64, count: usize| ((lo / DEPTH_CELL - 0.5).ceil().max(0.0) as usize, ((hi / DEPTH_CELL - 0.5).floor() + 1.0).clamp(0.0, count as f64) as usize);
+        let (i0, i1) = cells(a.0.min(b.0).min(c.0), a.0.max(b.0).max(c.0), self.columns);
+        let (j0, j1) = cells(a.1.min(b.1).min(c.1), a.1.max(b.1).max(c.1), self.rows);
+        for j in j0..j1 {
+            for i in i0..i1 {
+                let (x, y) = ((i as f64 + 0.5) * DEPTH_CELL, (j as f64 + 0.5) * DEPTH_CELL);
+                let u = ((x - a.0) * (c.1 - a.1) - (c.0 - a.0) * (y - a.1)) / area;
+                let v = ((b.0 - a.0) * (y - a.1) - (x - a.0) * (b.1 - a.1)) / area;
+                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                    let depth = a.2 + u * (b.2 - a.2) + v * (c.2 - a.2);
+                    let index = j * self.columns + i;
+                    self.depth[index] = self.depth[index].max(depth);
+                }
+            }
+        }
+    }
+
+    fn covers(&self, x: f64, y: f64, depth: f64) -> bool {
+        self.index(x, y).is_some_and(|index| self.depth[index] > depth + self.slack)
+    }
+}
+
 pub fn render(sheet: &mut Sheet, camera: Camera) -> Vec<f64> {
     let mut out = Records::default();
     if !camera.valid() {
@@ -795,7 +910,7 @@ pub fn render(sheet: &mut Sheet, camera: Camera) -> Vec<f64> {
     }
     let projector = Projector::new(&camera);
     frame(&mut out, &camera, &projector);
-    let Sheet { env, functions, cenv, cfunctions, rows, meshes, time } = sheet;
+    let Sheet { env, functions, cenv, cfunctions, rows, meshes, streams } = sheet;
     let mut scene = Scene {
         camera,
         projector,
@@ -804,7 +919,7 @@ pub fn render(sheet: &mut Sheet, camera: Camera) -> Vec<f64> {
         cenv: cenv.as_mut_slice(),
         cfunctions: cfunctions.as_slice(),
         meshes,
-        time: *time,
+        streams,
         items: Vec::new(),
     };
     for (index, row) in rows.iter().enumerate() {
@@ -813,16 +928,19 @@ pub fn render(sheet: &mut Sheet, camera: Camera) -> Vec<f64> {
             scene.implicit(index, field);
             continue;
         }
+        if let Plot::Field3 { x, y, z } = plot {
+            scene.field(index, (x, y, z), row.flow);
+            continue;
+        }
         let index = index as f64;
         match plot {
             Plot::Surface { expr, axis, floor } => scene.surface(index, expr, *axis, *floor),
-            Plot::Curve3 { x, y, z, from, to } => scene.curve(index, (x, y, z), *from, *to),
+            Plot::Curve3 { x, y, z, from, to, system } => scene.curve(index, (x, y, z), *from, *to, *system),
             Plot::Point3 { x, y, z } => scene.point(index, [*x, *y, *z]),
             Plot::ComplexSurface { expr, hue, height } => scene.complex_surface(index, expr, hue, *height),
             Plot::ComplexPoint { re, im, .. } => scene.point(index, [*re, *im, 0.0]),
             Plot::CoordSurface { expr, system, given, u, v } => scene.coord_surface(index, expr, *system, *given, *u, *v),
-            Plot::ParamSurface { x, y, z, u, v, slots } => scene.param_surface(index, (x, y, z), *u, *v, *slots),
-            Plot::Field3 { x, y, z } => scene.field(index, (x, y, z), row.flow),
+            Plot::ParamSurface { x, y, z, u, v, slots, system } => scene.param_surface(index, (x, y, z), *u, *v, *slots, *system),
             Plot::Volume { u, v, w, slots, system, .. } => scene.solid(index, *u, (&v.0, &v.1), (&w.0, &w.1), *slots, *system),
             Plot::TangentPlane { point, gradient, normal } => scene.tangent_plane(index, *point, *gradient, *normal),
             _ => {}
@@ -831,7 +949,27 @@ pub fn render(sheet: &mut Sheet, camera: Camera) -> Vec<f64> {
     // Far items first; points and curves win ties so they stay visible on a surface.
     scene.items.sort_by(|a, b| a.depth.total_cmp(&b.depth).then(a.kind.total_cmp(&b.kind)));
     for item in &scene.items {
-        out.push(item.kind, item.row, item.shade, &item.points);
+        let points: Vec<(f64, f64)> = item.points.iter().map(|p| (p.0, p.1)).collect();
+        out.push(item.kind, item.row, item.shade, &points);
+    }
+    let flowing: Vec<usize> = rows.iter().enumerate().filter(|(_, row)| row.flow && !row.hidden && matches!(row.plot(), Some(Plot::Field3 { .. }))).map(|(index, _)| index).collect();
+    if flowing.is_empty() {
+        return out.0;
+    }
+    let faces = DepthBuffer::new(&scene.camera, &scene.items);
+    for row in flowing {
+        let Some(streams) = scene.streams.get(&row) else { continue };
+        for (phase, points) in &streams.ways {
+            let way: Vec<(f64, f64)> = points
+                .iter()
+                .flat_map(|(point, relative)| {
+                    let (sx, sy, depth) = scene.projector.screen(*point);
+                    let near = 0.5 + 0.5 * (depth / (scene.camera.range * 3_f64.sqrt())).clamp(-0.96, 1.0);
+                    [(sx, sy), (*relative, if faces.covers(sx, sy, depth) { -near } else { near })]
+                })
+                .collect();
+            out.push(STREAM, row as f64, *phase, &way);
+        }
     }
     out.0
 }
@@ -839,7 +977,7 @@ pub fn render(sheet: &mut Sheet, camera: Camera) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sheet::{Mode, RowInput, analyze};
+    use crate::sheet::{Mode, RowInput, analyze, analyze_in};
 
     const CAMERA: Camera = Camera { width: 600.0, height: 400.0, yaw: -0.6, pitch: 0.45, range: 10.0 };
 
@@ -854,9 +992,19 @@ mod tests {
         records_in(Mode::Space, texts, camera)
     }
 
+    fn plain_rows(texts: &[&str]) -> Vec<RowInput> {
+        texts.iter().map(|text| RowInput { text: text.to_string(), ..RowInput::default() }).collect()
+    }
+
     fn records_in(mode: Mode, texts: &[&str], camera: Camera) -> Vec<Record> {
-        let inputs: Vec<RowInput> = texts.iter().map(|text| RowInput { text: text.to_string(), ..RowInput::default() }).collect();
-        let mut sheet = analyze(mode, &inputs);
+        drawn(analyze(mode, &plain_rows(texts)), camera)
+    }
+
+    fn records_in_system(system: System, texts: &[&str], camera: Camera) -> Vec<Record> {
+        drawn(analyze_in(system, &plain_rows(texts)), camera)
+    }
+
+    fn drawn(mut sheet: Sheet, camera: Camera) -> Vec<Record> {
         let data = render(&mut sheet, camera);
         let mut out = Vec::new();
         let mut at = 0;
@@ -986,8 +1134,26 @@ mod tests {
     }
 
     #[test]
+    fn curves_and_surfaces_in_coordinates_are_the_ones_in_space() {
+        let same = |system: System, written: &str, plain: &str| {
+            let (a, b) = (records_in_system(system, &[written], CAMERA), records(&[plain], CAMERA));
+            assert_eq!(a.len(), b.len(), "{written}");
+            for (a, b) in a.iter().zip(&b) {
+                assert_eq!(a.kind, b.kind);
+                for (p, q) in a.points.iter().zip(&b.points) {
+                    assert!((p.0 - q.0).abs() < 1e-6 && (p.1 - q.1).abs() < 1e-6, "{written}");
+                }
+            }
+        };
+        same(System::Cylindrical, "(2, t, t / 4)", "(2cos t, 2sin t, t / 4)");
+        same(System::Spherical, "(3, t, π/4)", "(3 sin(π/4) cos t, 3 sin(π/4) sin t, 3 cos(π/4) + 0t)");
+        same(System::Cylindrical, "(4 + cos v, u, sin v)", "((4 + cos v) cos u, (4 + cos v) sin u, sin v)");
+        same(System::Cylindrical, "x^2 + z^2 = 9 - y^2", "x^2 + z^2 = 9 - y^2");
+    }
+
+    #[test]
     fn cylindrical_surfaces_are_shaded_and_stay_inside_the_cube() {
-        let found = records_in(Mode::Cylindrical, &["r = 2", "z = r^2 / 4", "r = 1 + cos(φ)", "z = φ / 2", "φ = π/4", "r = 30"], CAMERA);
+        let found = records_in_system(System::Cylindrical, &["r = 2", "z = r^2 / 4", "r = 1 + cos(φ)", "z = φ / 2", "φ = π/4", "r = 30"], CAMERA);
         for row in 0..5 {
             let polygons: Vec<&Record> = found.iter().filter(|r| r.kind == POLYGON && r.row == row as f64).collect();
             assert!(polygons.len() > 1000, "row {row}: {}", polygons.len());
@@ -1000,7 +1166,7 @@ mod tests {
         let projector = Projector::new(&top);
         let (cx, cy, _) = projector.screen([0.0, 0.0, 0.0]);
         let radius = 2.0 * projector.scale;
-        for record in records_in(Mode::Cylindrical, &["r = 2"], top).iter().filter(|r| r.kind == POLYGON) {
+        for record in records_in_system(System::Cylindrical, &["r = 2"], top).iter().filter(|r| r.kind == POLYGON) {
             for (x, y) in &record.points {
                 assert!((((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - radius).abs() < 0.5, "{x}, {y}");
             }
@@ -1009,7 +1175,7 @@ mod tests {
 
     #[test]
     fn spherical_surfaces_are_shaded_and_stay_inside_the_cube() {
-        let found = records_in(Mode::Spherical, &["ρ = 2", "φ = π/4", "ρ = 1 + cos(θ)", "θ = π/3", "ρ = 30"], CAMERA);
+        let found = records_in_system(System::Spherical, &["ρ = 2", "φ = π/4", "ρ = 1 + cos(θ)", "θ = π/3", "ρ = 30"], CAMERA);
         for row in 0..4 {
             let polygons: Vec<&Record> = found.iter().filter(|r| r.kind == POLYGON && r.row == row as f64).collect();
             assert!(polygons.len() > 1000, "row {row}: {}", polygons.len());
@@ -1022,7 +1188,7 @@ mod tests {
         let (cx, cy, _) = projector.screen([0.0, 0.0, 0.0]);
         let radius = 2.0 * projector.scale;
         let mut farthest: f64 = 0.0;
-        for record in records_in(Mode::Spherical, &["ρ = 2"], CAMERA).iter().filter(|r| r.kind == POLYGON) {
+        for record in records_in_system(System::Spherical, &["ρ = 2"], CAMERA).iter().filter(|r| r.kind == POLYGON) {
             for (x, y) in &record.points {
                 farthest = farthest.max(((x - cx).powi(2) + (y - cy).powi(2)).sqrt());
             }
@@ -1033,7 +1199,7 @@ mod tests {
         let projector = Projector::new(&top);
         let (cx, cy, _) = projector.screen([0.0, 0.0, 0.0]);
         let half = 10.0 * projector.scale;
-        let cut = records_in(Mode::Spherical, &["ρ = 12"], top);
+        let cut = records_in_system(System::Spherical, &["ρ = 12"], top);
         assert!(cut.iter().filter(|r| r.kind == POLYGON).count() > 200);
         for record in cut.iter().filter(|r| r.kind == POLYGON) {
             for (x, y) in &record.points {
@@ -1112,6 +1278,18 @@ mod tests {
         assert!(sheet.meshes[&0].polygons.len() < quads);
         // A pole is no surface: 1/x = 0 has no zero, though 1/x changes sign across x = 0.
         assert!(records(&["1/x = 0"], small).iter().all(|r| r.kind != POLYGON));
+        // Neither does the jump of a step, or of an angle at the end of its turn.
+        assert!(records(&["floor(x) = 0.5 + 0y + 0z"], small).iter().all(|r| r.kind != POLYGON));
+        assert!(records(&["tanh(200 x) = 0y + 0z"], small).iter().any(|r| r.kind == POLYGON));
+        assert!(records_in_system(System::Cylindrical, &["φ + r + 0z = 2 + 4π"], small).iter().all(|r| r.kind != POLYGON));
+        let mut jump = analyze_in(System::Cylindrical, &plain_rows(&["φ + r = 2"]));
+        render(&mut jump, small);
+        for (polygon, _) in &jump.meshes[&0].polygons {
+            for [x, y, _] in polygon {
+                let (r, phi) = ((x * x + y * y).sqrt(), y.atan2(*x).rem_euclid(TAU));
+                assert!((phi + r - 2.0).abs() < 0.3 || r < 0.2, "({x}, {y}) is off the surface");
+            }
+        }
     }
 
     #[test]
@@ -1216,47 +1394,78 @@ mod tests {
         assert!(records(&["int(1, 0, 1, 0, 1, ln(-1), 1)"], CAMERA).iter().all(|record| record.kind != POLYGON));
     }
 
-    #[test]
-    fn flowing_arrows_drift_with_the_time_and_come_back_after_a_cycle() {
-        let arrows = |flow: bool, time: f64| -> Vec<Vec<(f64, f64)>> {
-            let inputs = [RowInput { text: "(-y, x, 1)".into(), flow, ..RowInput::default() }];
-            let mut sheet = analyze(Mode::Space, &inputs);
-            sheet.time = time;
-            let data = render(&mut sheet, CAMERA);
-            let mut out = Vec::new();
-            let mut at = 0;
-            while at < data.len() {
-                let count = data[at + 3] as usize;
-                if data[at] == ARROW {
-                    out.push((0..count).map(|i| (data[at + 4 + 2 * i], data[at + 5 + 2 * i])).collect());
-                }
-                at += 4 + 2 * count;
+    /// The streams of a frame: their start in the cycle and their points as (x, y, relative, nearness).
+    fn streams_of(sheet: &mut Sheet, camera: Camera) -> Vec<(f64, Vec<[f64; 4]>)> {
+        let data = render(sheet, camera);
+        let (mut out, mut at) = (Vec::new(), 0);
+        while at < data.len() {
+            let count = data[at + 3] as usize;
+            if data[at] == STREAM {
+                out.push((data[at + 2], data[at + 4..at + 4 + 2 * count].chunks(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()));
             }
-            out
-        };
-        assert_eq!(arrows(false, 0.0), arrows(false, 0.37));
-        let (early, late) = (arrows(true, 0.1), arrows(true, 0.35));
-        assert!(early.len() > 200 && late.len() > 200, "{} {}", early.len(), late.len());
-        assert_ne!(early, late);
-        let again = arrows(true, 1.1);
-        assert_eq!(early.len(), again.len());
-        assert!(early.iter().flatten().zip(again.iter().flatten()).all(|(a, b)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6));
+            at += 4 + 2 * count;
+        }
+        out
+    }
+
+    #[test]
+    fn flowing_fields_carry_streams_that_orbiting_keeps_and_faces_cover() {
+        let row = |text: &str, flow: bool| RowInput { text: text.into(), flow, ..RowInput::default() };
+        assert!(streams_of(&mut analyze(Mode::Space, &[row("(-y, x, 0)", false)]), CAMERA).is_empty());
+        let mut sheet = analyze(Mode::Space, &[row("(-y, x, 0)", true)]);
+        let streams = streams_of(&mut sheet, CAMERA);
+        assert!(streams.len() > 300, "{}", streams.len());
+        assert!(streams.iter().all(|(phase, points)| (0.0..1.0).contains(phase) && points.iter().all(|p| p[3] > 0.0 && p[3] <= 1.0 && (0.0..=1.0).contains(&p[2]))));
+        // The particles of a rotation stay on their circles.
+        for (_, points) in &sheet.streams[&0].ways {
+            let radius = |p: [f64; 3]| p[0].hypot(p[1]);
+            let first = radius(points[0].0);
+            assert!(points.iter().all(|(p, _)| (radius(*p) - first).abs() < 1e-3 * (1.0 + first) && p[2] == points[0].0[2]));
+        }
+        // Orbiting keeps the ways, zooming traces them again, and a hidden row has none.
+        let ways = sheet.streams[&0].ways.clone();
+        streams_of(&mut sheet, Camera { yaw: 1.0, ..CAMERA });
+        assert_eq!(format!("{:?}", sheet.streams[&0].ways), format!("{ways:?}"));
+        streams_of(&mut sheet, Camera { range: 4.0, ..CAMERA });
+        assert_eq!(sheet.streams[&0].range, 4.0);
+        assert!(streams_of(&mut analyze(Mode::Space, &[RowInput { hidden: true, ..row("(-y, x, 0)", true) }]), CAMERA).is_empty());
+        // Seen from above, a plane at z = 0 covers the particles below it and none above it.
+        let top = Camera { pitch: TAU / 4.0 - 1e-6, ..CAMERA };
+        let mut covered = analyze(Mode::Space, &[row("F(x, y, z) = (1, 0, 0)", true), row("z = 0x", false)]);
+        let found = streams_of(&mut covered, top);
+        for ((_, way), (_, points)) in covered.streams[&0].ways.iter().zip(&found) {
+            for ((world, _), shown) in way.iter().zip(points) {
+                if world[2].abs() > 0.5 && world[0].abs() < 9.5 && world[1].abs() < 9.5 {
+                    assert_eq!(shown[3] < 0.0, world[2] < 0.0, "{world:?}");
+                }
+            }
+        }
     }
 
     #[test]
     fn solids_in_cylindrical_and_spherical_coordinates_are_round() {
         let camera = Camera { range: 4.0, ..CAMERA };
-        let frame = records_in(Mode::Cylindrical, &[], camera).len();
+        let frame = records_in_system(System::Cylindrical, &[], camera).len();
         // A cylinder of radius 2 from z = 0 to 3: its side at r = 0 has no area and is left out.
-        let cylinder = records_in(Mode::Cylindrical, &["int(1, 0, 2, 0, 2π, 0, 3)"], camera);
+        let cylinder = records_in_system(System::Cylindrical, &["int(1, 0, 2, 0, 2π, 0, 3)"], camera);
         let faces = cylinder.iter().filter(|record| record.kind == POLYGON).count();
         assert_eq!(faces, 2 * SOLID_CELLS * SOLID_CELLS + 3 * SOLID_CELLS);
         assert!(cylinder.len() > frame);
         // The ball of radius 2 fills a disc on screen: every face lies within 2 units of the centre.
-        let ball = records_in(Mode::Spherical, &["int(1, 0, 2, 0, 2π, 0, π)"], camera);
-        let scale = camera.width.min(camera.height) / (2.0 * camera.range * 3_f64.sqrt());
+        let ball = records_in_system(System::Spherical, &["int(1, 0, 2, 0, 2π, 0, π)"], camera);
+        let scale = Projector::new(&camera).scale;
         let faces: Vec<&Record> = ball.iter().filter(|record| record.kind == POLYGON).collect();
         assert!(faces.len() > SOLID_CELLS * SOLID_CELLS);
-        assert!(faces.iter().all(|record| record.points.iter().all(|p| (p.0 - 300.0).hypot(p.1 - 200.0) <= 2.0 * scale * 1.2 + 1e-6)));
+        let reach = |faces: &[&Record], ways: [f64; 2]| faces.iter().flat_map(|record| &record.points).map(|p| (p.0 - 300.0) * ways[0] + (p.1 - 200.0) * ways[1]).fold(f64::MIN, f64::max) / scale;
+        for turn in 0..8 {
+            let (sin, cos) = (f64::from(turn) * TAU / 8.0).sin_cos();
+            assert!((reach(&faces, [cos, sin]) - 2.0).abs() < 0.04, "turn {turn}: {}", reach(&faces, [cos, sin]));
+        }
+        // The cap of an ice-cream cone is round too: it reaches the full radius above the pole.
+        let side = Camera { pitch: 0.0, ..camera };
+        let cone = records_in_system(System::Spherical, &["int(1, 0, 2, 0, 2π, 0, π/4)"], side);
+        let cone: Vec<&Record> = cone.iter().filter(|record| record.kind == POLYGON).collect();
+        assert!((reach(&cone, [0.0, -1.0]) - 2.0).abs() < 0.04);
+        assert!((reach(&cone, [1.0, 0.0]) - 2.0_f64.sqrt()).abs() < 0.04);
     }
 }

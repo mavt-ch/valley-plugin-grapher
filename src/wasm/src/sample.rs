@@ -11,7 +11,8 @@
 //! 5 × 10ⁿ step nearest to a twentieth of the view's width, so about 13 to 32 arrows cross it at any zoom and they keep
 //! their places while panning. Each arrow is centred on its lattice point; its length is the cell's width times the
 //! magnitude relative to the 90th percentile of the magnitudes in view, capped at nine tenths of the cell, so no arrow
-//! reaches into a neighbour's cell.
+//! reaches into a neighbour's cell. A flowing field adds streams, the ways of particles that run along it in real time:
+//! they are sampled once per view and the canvas moves the particles along them, so a frame costs no evaluation.
 //!
 //! The level curves of `f(x, y) = …` are traced by the same marching squares, once per level: at most the row's count of
 //! levels on round multiples of a 1, 2 or 5 × 10ⁿ step across the values in view (from the 2nd to the 98th percentile,
@@ -36,6 +37,9 @@ pub const CONTOUR: f64 = 2.0;
 pub const REGION: f64 = 3.0;
 /// One arrow of a vector field.
 pub const ARROW: f64 = 4.0;
+/// The way of one particle of a flowing vector field: a point every `STREAM_STEP` seconds, with the particle's own start
+/// in the cycle in place of the world x and the magnitude relative to the view's reference as the parameter.
+pub const STREAM: f64 = 5.0;
 pub const STRIDE: usize = 5;
 
 /// Lattice steps across the view's width that a vector field aims for (see the module notes).
@@ -459,9 +463,8 @@ impl Graph<'_> {
 
     // ---- vector fields F(x, y) = (P, Q) ----
 
-    /// With `flow` (the sheet's time and the row), every arrow drifts from its lattice point along the field for one
-    /// cycle and starts again, each at its own point of the cycle (see `flow_phase`).
-    fn field(&mut self, p: &Expr, q: &Expr, flow: Option<(f64, usize)>) {
+    /// One arrow per lattice point; with `flow` (the row's number) also the streams its animation runs along.
+    fn field(&mut self, p: &Expr, q: &Expr, flow: Option<usize>) {
         let view = self.view;
         let (kx, ky) = (view.kx(), view.ky());
         // The lattice is laid in axis coordinates (decades on a logarithmic axis), so it keeps its places while panning.
@@ -480,61 +483,77 @@ impl Graph<'_> {
         for j in rows.0..=rows.1 {
             for i in columns.0..=columns.1 {
                 let (wx, wy) = (unaxis(view.log_x, i as f64 * step_x), unaxis(view.log_y, j as f64 * step_y));
-                self.env[X] = wx;
-                self.env[Y] = wy;
-                let (fx, fy) = (eval(p, self.env, self.functions), eval(q, self.env, self.functions));
-                let magnitude = fx.hypot(fy);
-                if magnitude.is_finite() && magnitude > 0.0 {
-                    arrows.push((i, j, wx, wy, fx / magnitude, fy / magnitude, magnitude));
+                if let Some((value, magnitude)) = self.vector(p, q, [wx, wy]) {
+                    arrows.push((wx, wy, value[0] / magnitude, value[1] / magnitude, magnitude));
                 }
             }
         }
-        let mut magnitudes: Vec<f64> = arrows.iter().map(|arrow| arrow.6).collect();
+        let mut magnitudes: Vec<f64> = arrows.iter().map(|arrow| arrow.4).collect();
         let Some(reference) = percentile(&mut magnitudes, 0.9) else { return };
         let cell = (step_x * kx).min(step_y * ky);
-        for (i, j, wx, wy, ux, uy, magnitude) in arrows {
-            let mut grown = 1.0;
-            let (mut wx, mut wy, mut ux, mut uy, mut magnitude) = (wx, wy, ux, uy, magnitude);
-            if let Some((time, row)) = flow {
-                let phase = flow_phase(time, &[row as i64, i, j]);
-                grown = flow_size(phase);
-                // A lattice cell in world units at the arrow's point: the step itself on linear axes.
-                let step = (view.wx(view.sx(wx) + cell) - wx).abs().min((view.wy(view.sy(wy) - cell) - wy).abs());
-                // The reference magnitude crosses FLOW_REACH cells per cycle; stronger arrows are no faster, so none
-                // overtakes the lattice.
-                let velocity = |graph: &mut Self, x: f64, y: f64| -> Option<[f64; 2]> {
-                    graph.env[X] = x;
-                    graph.env[Y] = y;
-                    let (fx, fy) = (eval(p, graph.env, graph.functions), eval(q, graph.env, graph.functions));
-                    let size = fx.hypot(fy);
-                    (size.is_finite() && size > 0.0).then(|| {
-                        let pace = FLOW_REACH * step * (size / reference).min(1.0) / size;
-                        [fx * pace, fy * pace]
-                    })
-                };
-                let Some(at) = drift([wx, wy], phase, |point| velocity(self, point[0], point[1])) else { continue };
-                (wx, wy) = (at[0], at[1]);
-                self.env[X] = wx;
-                self.env[Y] = wy;
-                let (fx, fy) = (eval(p, self.env, self.functions), eval(q, self.env, self.functions));
-                magnitude = fx.hypot(fy);
-                if !(magnitude.is_finite() && magnitude > 0.0) {
-                    continue;
-                }
-                (ux, uy) = (fx / magnitude, fy / magnitude);
-            }
+        for (wx, wy, ux, uy, magnitude) in arrows {
             let relative = (magnitude / reference).min(1.0);
-            let half = 0.5 * ARROW_REACH * cell * relative * grown;
+            let half = 0.5 * ARROW_REACH * cell * relative;
             let (sx, sy) = (view.sx(wx), view.sy(wy));
             if half < 1.0 || !(sx.is_finite() && sy.is_finite()) {
                 continue;
             }
-            let (dx, dy) = (ux * half, -uy * half);
+            // On a logarithmic axis the arrow lies along the way through its point as it looks there.
+            let slope = |log: bool, k: f64, at: f64| if log { k / (at * std::f64::consts::LN_10) } else { k };
+            let (nx, ny) = (ux * slope(view.log_x, kx, wx), -uy * slope(view.log_y, ky, wy));
+            let length = nx.hypot(ny);
+            if !(length > 0.0 && length.is_finite()) {
+                continue;
+            }
+            let (dx, dy) = (nx / length * half, ny / length * half);
             self.out.begin(ARROW);
             self.out.push(sx - dx, sy - dy, view.wx(sx - dx), view.wy(sy - dy), magnitude);
             self.out.push(sx + dx, sy + dy, view.wx(sx + dx), view.wy(sy + dy), relative);
             self.out.end();
         }
+        let Some(row) = flow else { return };
+        // Streams start scattered over the lattice cells in view and one beyond it on every side, so some flow in.
+        let (columns, rows) = ((columns.0 - 2, columns.1 + 1), (rows.0 - 2, rows.1 + 1));
+        let cells = ((columns.1 - columns.0 + 1).max(0) * (rows.1 - rows.0 + 1).max(0)) as usize;
+        let seeds = if cells * 2 <= STREAM_BUDGET { 2 } else { 1 };
+        let margin = 2.0 * cell;
+        for j in rows.0..=rows.1 {
+            for i in columns.0..=columns.1 {
+                for seed in 0..seeds {
+                    let chance = |salt: i64| scatter(&[row as i64, i, j, seed, salt]);
+                    let start = [unaxis(view.log_x, (i as f64 + chance(0)) * step_x), unaxis(view.log_y, (j as f64 + chance(1)) * step_y)];
+                    let points = stream(start, |point| {
+                        let (value, magnitude) = self.vector(p, q, point)?;
+                        let (sx, sy) = (view.sx(point[0]), view.sy(point[1]));
+                        if !(sx >= -margin && sx <= view.width + margin && sy >= -margin && sy <= view.height + margin) {
+                            return None;
+                        }
+                        // A lattice cell in world units at the point: the step itself on linear axes.
+                        let step = (view.wx(sx + cell) - point[0]).abs().min((view.wy(sy - cell) - point[1]).abs());
+                        let relative = magnitude / reference;
+                        let pace = STREAM_SPEED * step * relative.min(STREAM_CAP) / magnitude;
+                        Some((value.map(|v| v * pace), relative.min(1.0)))
+                    });
+                    if points.len() < STREAM_LEAST {
+                        continue;
+                    }
+                    let phase = chance(2);
+                    self.out.begin(STREAM);
+                    for (point, relative) in points {
+                        self.out.push(view.sx(point[0]), view.sy(point[1]), phase, 0.0, relative);
+                    }
+                    self.out.end();
+                }
+            }
+        }
+    }
+
+    /// The field at a point and its magnitude, where it has a direction.
+    fn vector(&mut self, p: &Expr, q: &Expr, point: [f64; 2]) -> Option<([f64; 2], f64)> {
+        (self.env[X], self.env[Y]) = (point[0], point[1]);
+        let value = [eval(p, self.env, self.functions), eval(q, self.env, self.functions)];
+        let magnitude = value[0].hypot(value[1]);
+        (magnitude.is_finite() && magnitude > 0.0).then_some((value, magnitude))
     }
 
     // ---- F(x, y) = 0 by marching squares, and the regions where F < 0 or F > 0 ----
@@ -742,44 +761,47 @@ pub fn nice_near(raw: f64) -> f64 {
     [1.0, 2.0, 5.0, 10.0].map(|factor| factor * base).into_iter().min_by(|a, b| (a / raw).ln().abs().total_cmp(&(b / raw).ln().abs())).unwrap_or(raw)
 }
 
-/// The value below which `share` of the finite `values` lie; `None` when there are none. Reorders `values`.
-/// Lattice cells an arrow of the reference magnitude drifts in one cycle of a flowing field.
-pub const FLOW_REACH: f64 = 1.5;
-/// Midpoint steps of one drift.
-const FLOW_STEPS: usize = 6;
+/// How long one run of a flow's particle takes, in seconds, and the points its stream has: one every `STREAM_STEP` seconds.
+pub const STREAM_POINTS: usize = 49;
+pub const STREAM_STEP: f64 = 1.0 / 12.0;
+/// Lattice cells a particle crosses in a second where the field has its reference magnitude; it is as fast as the field is
+/// strong, up to `STREAM_CAP` times that.
+pub const STREAM_SPEED: f64 = 1.7;
+pub const STREAM_CAP: f64 = 1.6;
+/// A stream with fewer points is left out: its particle would only blink.
+pub const STREAM_LEAST: usize = 5;
+/// The most streams of one plane field.
+const STREAM_BUDGET: usize = 900;
 
-/// Where in its cycle (0–1) the arrow with these lattice indices is at `time` cycles: each arrow starts at its own
-/// moment, fixed by its indices, so the lattice never jumps back as a whole.
-pub fn flow_phase(time: f64, key: &[i64]) -> f64 {
+/// A number in [0, 1) fixed by `key`: where in its cell a stream starts and when its particle does.
+pub fn scatter(key: &[i64]) -> f64 {
     let mut hash: u64 = 0x9e37_79b9_7f4a_7c15;
     for value in key {
         hash = (hash ^ *value as u64).wrapping_mul(0xff51_afd7_ed55_8ccd);
         hash ^= hash >> 33;
     }
-    (time + (hash >> 11) as f64 / (1_u64 << 53) as f64).rem_euclid(1.0)
+    (hash >> 11) as f64 / (1_u64 << 53) as f64
 }
 
-/// An arrow's size along its cycle: it grows over the first fifth and shrinks over the last, so its jump back to the
-/// lattice point happens at size zero.
-pub fn flow_size(phase: f64) -> f64 {
-    let edge = (phase.min(1.0 - phase) / 0.2).clamp(0.0, 1.0);
-    edge * edge * (3.0 - 2.0 * edge)
-}
-
-/// The point reached from `start` after `phase` of a cycle along `velocity` (displacement per cycle), by the midpoint
-/// rule; `None` where the field has no direction on the way.
-pub fn drift<const N: usize>(start: [f64; N], phase: f64, mut velocity: impl FnMut([f64; N]) -> Option<[f64; N]>) -> Option<[f64; N]> {
-    let h = phase / FLOW_STEPS as f64;
+/// The way of a particle from `start` along `velocity` (displacement per second, with a value to keep at each point), one
+/// point every `STREAM_STEP` seconds by the midpoint rule; it ends where the field has no direction.
+pub fn stream<const N: usize>(start: [f64; N], mut velocity: impl FnMut([f64; N]) -> Option<([f64; N], f64)>) -> Vec<([f64; N], f64)> {
+    let mut points = Vec::with_capacity(STREAM_POINTS);
     let mut at = start;
-    for _ in 0..FLOW_STEPS {
-        let first = velocity(at)?;
-        let middle: [f64; N] = std::array::from_fn(|k| at[k] + 0.5 * h * first[k]);
-        let second = velocity(middle)?;
-        at = std::array::from_fn(|k| at[k] + h * second[k]);
+    let Some((mut first, mut kept)) = velocity(at) else { return points };
+    points.push((at, kept));
+    while points.len() < STREAM_POINTS {
+        let middle: [f64; N] = std::array::from_fn(|k| at[k] + 0.5 * STREAM_STEP * first[k]);
+        let Some((second, _)) = velocity(middle) else { break };
+        at = std::array::from_fn(|k| at[k] + STREAM_STEP * second[k]);
+        let Some(next) = velocity(at) else { break };
+        (first, kept) = next;
+        points.push((at, kept));
     }
-    Some(at)
+    points
 }
 
+/// The value below which `share` of the finite `values` lie; `None` when there are none. Reorders `values`.
 pub fn percentile(values: &mut [f64], share: f64) -> Option<f64> {
     if values.is_empty() {
         return None;
@@ -833,8 +855,7 @@ pub fn sample(sheet: &mut Sheet, view: View) -> Vec<f64> {
     if !view.valid() {
         return out.data;
     }
-    let Sheet { env, functions, cenv, cfunctions, rows, time, .. } = sheet;
-    let time = *time;
+    let Sheet { env, functions, cenv, cfunctions, rows, .. } = sheet;
     for (index, row) in rows.iter().enumerate() {
         let Some(plot) = row.plot().filter(|_| !row.hidden) else { continue };
         out.row = index as f64;
@@ -861,7 +882,7 @@ pub fn sample(sheet: &mut Sheet, view: View) -> Vec<f64> {
                 }
             }
             Plot::Implicit(field) => graph.implicit(field),
-            Plot::Field { x, y } => graph.field(x, y, row.flow.then_some((time, index))),
+            Plot::Field { x, y } => graph.field(x, y, row.flow.then_some(index)),
             Plot::Contour { field, levels, .. } => graph.contours(field, *levels),
             Plot::Region { field, relation } => graph.region(field, *relation),
             Plot::Integral { body, from, to, .. } => graph.area(body, *from, *to),
@@ -1023,7 +1044,7 @@ mod tests {
     #[test]
     fn circles_three_ways() {
         let polar = paths(Mode::Polar, &["r = 3"], VIEW);
-        let pair = paths(Mode::Parametric, &["(3cos t, 3sin t)"], VIEW);
+        let pair = paths(Mode::Cartesian, &["(3cos t, 3sin t)"], VIEW);
         let implicit = paths(Mode::Cartesian, &["x^2 + y^2 = 9"], VIEW);
         for found in [&polar, &pair, &implicit] {
             assert_eq!(found.len(), 1);
@@ -1111,6 +1132,58 @@ mod tests {
         assert_eq!(nice_near(1.5), 2.0);
         assert_eq!(nice_near(3.0), 2.0);
         assert_eq!(nice_near(8.0), 10.0);
+    }
+
+    #[test]
+    fn flowing_fields_carry_streams_fixed_to_the_plane() {
+        let input = |text: &str, flow: bool| RowInput { text: text.into(), flow, ..RowInput::default() };
+        let streams = |text: &str, view: View| -> Vec<(f64, Vec<[f64; 3]>)> {
+            let data = sample(&mut analyze(Mode::Cartesian, &[input(text, true)]), view);
+            let (mut out, mut at) = (Vec::new(), 0);
+            while at < data.len() {
+                let count = data[at + 2] as usize;
+                if data[at + 1] == STREAM {
+                    out.push((data[at + 5], data[at + 3..at + 3 + STRIDE * count].chunks(STRIDE).map(|p| [p[0], p[1], p[4]]).collect()));
+                }
+                at += 3 + STRIDE * count;
+            }
+            out
+        };
+        // A still field has none, and its arrows are the same.
+        let still = sample(&mut analyze(Mode::Cartesian, &[input("(-y, x)", false)]), VIEW);
+        let flowing = sample(&mut analyze(Mode::Cartesian, &[input("(-y, x)", true)]), VIEW);
+        assert_eq!(flowing[..still.len()], still[..]);
+        let round = streams("(-y, x)", VIEW);
+        assert!(round.len() > 200, "{}", round.len());
+        for (phase, points) in &round {
+            assert!((0.0..1.0).contains(phase) && points.len() >= STREAM_LEAST && points.len() <= STREAM_POINTS);
+            // A rotation's particles stay on their circles, as fast as they are far out up to the cap.
+            let radius = |p: &[f64; 3]| (p[0] - VIEW.width / 2.0).hypot(p[1] - VIEW.height / 2.0);
+            let first = radius(&points[0]);
+            assert!(points.iter().all(|p| (radius(p) - first).abs() < 0.2), "{first}");
+        }
+        let speed = |points: &[[f64; 3]]| (points[1][0] - points[0][0]).hypot(points[1][1] - points[0][1]);
+        assert!(round.iter().all(|(_, points)| speed(points) < 12.0));
+        // Panning by whole pixels moves the same streams along: their starts are fixed to the plane.
+        let moved = streams("(-y, x)", View { cx: VIEW.cx + 10.0 / VIEW.scale, ..VIEW });
+        let start = |streams: &[(f64, Vec<[f64; 3]>)], shift: f64| -> std::collections::HashSet<(i64, i64)> { streams.iter().map(|(_, p)| (((p[0][0] + shift) * 8.0).round() as i64, (p[0][1] * 8.0).round() as i64)).collect() };
+        let (before, after) = (start(&round, 0.0), start(&moved, 10.0));
+        assert!(before.intersection(&after).count() * 10 > before.len() * 8, "{} of {}", before.intersection(&after).count(), before.len());
+        // On logarithmic axes an arrow lies along the streams there: those of (2x, -2y) keep x y, a straight line falling at 45°.
+        let log = View { log_x: true, log_y: true, cx: 1.0, cy: 1.0, ..VIEW };
+        let data = sample(&mut analyze(Mode::Cartesian, &[input("(2x, -2y)", false)]), log);
+        let mut at = 0;
+        while at < data.len() {
+            let count = data[at + 2] as usize;
+            let (dx, dy) = (data[at + 3 + STRIDE] - data[at + 3], data[at + 4 + STRIDE] - data[at + 4]);
+            assert!(dx > 0.0 && (dx - dy).abs() < 1e-3 * dx, "{dx} {dy}");
+            at += 3 + STRIDE * count;
+        }
+        // A sink takes its particles in: none runs past it.
+        assert!(streams("(-x, -y)", VIEW).iter().all(|(_, points)| points.windows(2).all(|pair| {
+            let away = |p: &[f64; 3]| (p[0] - VIEW.width / 2.0).hypot(p[1] - VIEW.height / 2.0);
+            away(&pair[1]) <= away(&pair[0]) + 1e-6
+        })));
     }
 
     #[test]

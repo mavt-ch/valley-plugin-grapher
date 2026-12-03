@@ -3,7 +3,8 @@ import { React, api } from './runtime'
 import type { Size } from './draw'
 import { Download, iconSource } from './icons'
 import { uiText } from './localization'
-import { MAIN_GRAPH, MODES, type Mode } from './model'
+import { modeOf } from './legacyViews'
+import { MAIN_GRAPH, type Mode } from './model'
 import { viewOf } from './views'
 import { SvgContext, type Measure, type Normalize } from './svg'
 import type { GrapherStore } from './store'
@@ -115,8 +116,8 @@ export function provideGraphSurface(pluginApi: ValleyPluginApi, store: GrapherSt
       return () => offs.forEach((off) => off())
     },
     restore: (state, instanceId) => {
-      const mode = state.mode
-      if (typeof mode === 'string' && MODES.includes(mode as Mode)) store.setMode(store.graphIdOf(instanceId || MAIN_GRAPH), mode as Mode)
+      const mode = modeOf(state.mode)
+      if (mode) store.setMode(store.graphIdOf(instanceId || MAIN_GRAPH), mode)
     }
   })
 }

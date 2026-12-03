@@ -5,7 +5,8 @@ import type { UiMenuItem } from '@valley/plugin-sdk'
 import { bookmarksIn, definedByText, filedIn, folderMode, groupCount, sameExpression, subgroups, type BookmarkDrop } from './bookmarks'
 import { Bookmark as BookmarkIcon, Check, ChevronDown, CollapseAll, CopyPlus, Eye, EyeOff, ExpandAll, FolderIcon, FolderOpen, FolderPlus, More, NoteIcon, Pencil, TableIcon, Trash } from './icons'
 import { uiText } from './localization'
-import { INTEGRAL_AXES, MathText } from './MathText'
+import { SYSTEMS } from './coordinates'
+import { MathText } from './MathText'
 import { BOOKMARK_GROUP_NAME_MAX, MAIN_GRAPH, type Bookmark, type BookmarkGroup, type Mode, type Row } from './model'
 import { NOTES_SEGMENT } from './Notes'
 import { getStore, useGrapher } from './store'
@@ -76,7 +77,7 @@ const BookmarkContent = ({ item }: { item: Bookmark }): ReactElement => {
     const count = table.cells.filter(([x, y]) => x.trim() || y.trim()).length
     return <span className="grapher-bookmark-table"><TableIcon />{uiText('bookmarks.table', { count })}</span>
   }
-  return <MathText text={item.row.text} otherwise={uiText('math.otherwise')} axes={INTEGRAL_AXES[item.mode]} />
+  return <MathText text={item.row.text} otherwise={uiText('math.otherwise')} axes={item.row.system && SYSTEMS[item.row.system].axes} />
 }
 
 /** The names of the sliders and functions saved with a bookmark, shown after its expression. */
@@ -263,6 +264,7 @@ export const BookmarkList = ({ graph, mode, renaming: initial, close }: { graph:
               else if (event.key === 'Escape') { event.preventDefault(); finishEdit(null) }
             }} />
         ) : <span className="grapher-bookmark-math"><BookmarkContent item={item} /></span>}
+        {!edited && item.row.system ? <span className="grapher-bookmark-coordinates" aria-label={uiText(`coords.${item.row.system}`)}>{SYSTEMS[item.row.system].tag}</span> : null}
         {edited ? null : needs.length ? <span className="grapher-bookmark-needs" {...api.ui.tooltip(uiText('bookmarks.needs', { names: needs.join(', ') }))}>{needs.join(' · ')}</span> : null}
         {selected && !edited ? <Check className="grapher-bookmark-check" /> : null}
         <span className="grapher-bookmark-view" role="img" aria-label={viewName} data-other={item.mode !== mode || undefined}><ViewIcon /></span>

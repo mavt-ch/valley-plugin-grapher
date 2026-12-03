@@ -2,8 +2,8 @@ import { paletteRef } from '@valley/plugin-sdk/palette'
 import { bookmarkId } from './bookmarks'
 import { colorOrder, createRow, type Bookmark, type BookmarkGroup, type Bookmarks, type Mode, type Row } from './model'
 
-/** One example: its text, view and the row fields it needs (ranges, floor curves, flowing arrows). */
-type Example = [mode: Mode, text: string, fields?: Partial<Pick<Row, 'from' | 'to' | 'from2' | 'to2' | 'floor' | 'flow'>>]
+/** One example: its text, view and the row fields it needs (ranges, coordinates, floor curves, flowing arrows). */
+type Example = [mode: Mode, text: string, fields?: Partial<Pick<Row, 'from' | 'to' | 'from2' | 'to2' | 'floor' | 'flow' | 'system'>>]
 /** A group of examples (`key` names it in the locale catalogue), with subgroups one level deep. */
 interface ExampleGroup {
   key: string
@@ -23,7 +23,7 @@ const EXAMPLES: ExampleGroup[] = [
   },
   {
     key: 'curves',
-    items: [['polar', 'r = 1 + cos(θ)'], ['polar', 'r = 2 sin(3θ)'], ['parametric', '(cos(3t), sin(2t))'], ['parametric', '(0.2t cos t, 0.2t sin t)', { from: '0', to: '6π' }]]
+    items: [['polar', 'r = 1 + cos(θ)'], ['polar', 'r = 2 sin(3θ)'], ['cartesian', '(cos(3t), sin(2t))'], ['cartesian', '(0.2t cos t, 0.2t sin t)', { from: '0', to: '6π' }]]
   },
   {
     key: 'space',
@@ -36,7 +36,7 @@ const EXAMPLES: ExampleGroup[] = [
     ],
     subgroups: [
       { key: 'integrals', items: [['space', 'int(3 + sin(x) cos(y), -5, 5, -5, 5)'], ['space', 'int(1, 0, 6, 0, 6 - x, 0, 6 - x - y)'], ['space', 'int(1, -5, 5, -sqrt(25 - x^2), sqrt(25 - x^2), -sqrt(25 - x^2 - y^2), sqrt(25 - x^2 - y^2))']] },
-      { key: 'coordinates', items: [['cylindrical', 'r = 1 + cos(φ)', { from2: '-4', to2: '0' }], ['cylindrical', 'int(1, 0, 3, 0, 2π, r, 3)'], ['spherical', 'ρ = 2', { from2: '0', to2: 'π/4' }]] }
+      { key: 'coordinates', items: [['space', 'r = 1 + cos(φ)', { system: 'cylindrical', from2: '-4', to2: '0' }], ['space', 'int(1, 0, 3, 0, 2π, r, 3)', { system: 'cylindrical' }], ['space', 'ρ = 2', { system: 'spherical', from2: '0', to2: 'π/4' }]] }
     ]
   },
   {
@@ -46,9 +46,9 @@ const EXAMPLES: ExampleGroup[] = [
 ]
 
 /** Every example as plain data, for the tests: view, text and the group path of locale keys. */
-export const EXAMPLE_ENTRIES: { mode: Mode; text: string; path: string[] }[] = EXAMPLES.flatMap((group) => [
-  ...group.items.map(([mode, text]) => ({ mode, text, path: [group.key] })),
-  ...(group.subgroups ?? []).flatMap((sub) => sub.items.map(([mode, text]) => ({ mode, text, path: [group.key, sub.key] })))
+export const EXAMPLE_ENTRIES: { mode: Mode; text: string; system?: Row['system']; path: string[] }[] = EXAMPLES.flatMap((group) => [
+  ...group.items.map(([mode, text, fields]) => ({ mode, text, system: fields?.system, path: [group.key] })),
+  ...(group.subgroups ?? []).flatMap((sub) => sub.items.map(([mode, text, fields]) => ({ mode, text, system: fields?.system, path: [group.key, sub.key] })))
 ])
 
 /** The bookmarks a file without any gets once: the examples in their groups, named in the user's language (`name(key)`). */

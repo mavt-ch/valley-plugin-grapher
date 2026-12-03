@@ -1,35 +1,26 @@
 import { React } from './runtime'
 import type { KeyboardEvent, PointerEvent, ReactElement } from 'react'
-import { arrowShape, colorOf, fieldArrow, magnitudeOpacity, readTheme, type Size, type Theme } from './draw'
+import { arrowShape, colorOf, fieldArrow, magnitudeOpacity, readTheme, rgb, type Size, type Theme } from './draw'
 import { SPACE, type Camera, type PlotEngine, type SpaceRecord } from './engine'
 import { Fit, Minus, Plus } from './icons'
 import { uiText } from './localization'
 import type { Row } from './model'
 import { getStore } from './store'
 import { noteCanvas } from './details'
-import { runFlow } from './animate'
+import { StillLayer, drawFlow, prefersStill, runFlow, spaceStreams, type FlowStyle, type Stream } from './flow'
 import { registerExporter, renderPng } from './exporting'
 import { degreeTicks, formatNumber, formatScientific, piTicks } from './ticks'
 import type { AxisUnits } from './model'
 import { AxisControls } from './AxisControls'
 import type { SpaceView } from './views'
 
+export { rgb }
+
 /** x towards the lower right, y towards the upper right, z up, the cube [-10, 10]³ in view. */
 export const HOME_CAMERA: Camera = { yaw: -0.6, pitch: 0.45, range: 10 }
 const MIN_RANGE = 1e-3
 const MAX_RANGE = 1e5
 const MAX_PITCH = Math.PI / 2 - 0.01
-
-/** A resolved colour as RGB, for shading; null when the format is unknown. */
-export function rgb(color: string): [number, number, number] | null {
-  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color.trim())
-  if (hex) {
-    const digits = hex[1].length === 3 ? [...hex[1]].map((digit) => digit + digit).join('') : hex[1]
-    return [0, 2, 4].map((at) => parseInt(digits.slice(at, at + 2), 16)) as [number, number, number]
-  }
-  const functional = /^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(color.trim())
-  return functional ? [Number(functional[1]), Number(functional[2]), Number(functional[3])] : null
-}
 
 /** `color` darkened to `shade` (0–1), in 32 steps so a surface reuses a few fill styles. */
 export function shaded(color: string, shade: number): string {
@@ -54,8 +45,8 @@ export function hueFill(value: number): string {
   return `hsl(${Math.round(hue * 360)}, 70%, ${Math.round(18 + shade * 46)}%)`
 }
 
-/** `uniform` marks vector fields whose arrows are not shaded by magnitude. */
-export function drawSpace(ctx: CanvasRenderingContext2D, records: readonly SpaceRecord[], colors: readonly string[], size: Size, theme: Theme, axisNames: readonly string[] = ['x', 'y', 'z'], units: AxisUnits = 'decimal', range = HOME_CAMERA.range, uniform: readonly boolean[] = []): void {
+/** `uniform` marks vector fields whose arrows are not shaded by magnitude, `flowing` those whose arrows give way to particles. */
+export function drawSpace(ctx: CanvasRenderingContext2D, records: readonly SpaceRecord[], colors: readonly string[], size: Size, theme: Theme, axisNames: readonly string[] = ['x', 'y', 'z'], units: AxisUnits = 'decimal', range = HOME_CAMERA.range, uniform: readonly boolean[] = [], flowing: readonly boolean[] = []): void {
   ctx.fillStyle = theme.background
   ctx.fillRect(0, 0, size.width, size.height)
   ctx.lineJoin = 'round'
@@ -92,6 +83,8 @@ export function drawSpace(ctx: CanvasRenderingContext2D, records: readonly Space
       trace(ctx, record.points)
       ctx.stroke()
     } else if (record.kind === SPACE.arrow && record.points.length >= 4) {
+      // In space the particles of a flowing field stand for its arrows, which would clutter them.
+      if (flowing[record.row]) continue
       const [ax, ay, bx, by] = record.points
       fieldArrow(ctx, ax, ay, bx, by, color, uniform[record.row] ? 1 : magnitudeOpacity(record.value))
     } else if (record.kind === SPACE.vector && record.points.length >= 4) {
@@ -172,23 +165,41 @@ export const SpaceCanvas = ({ view, rows, engine, graph, slot, units, embedded =
   const cameraRef = React.useRef<Camera>((embedded ? undefined : store.cameras[slot]) ?? home)
   const dragRef = React.useRef<{ id: number; x: number; y: number; camera: Camera } | null>(null)
   const frameRef = React.useRef<number | null>(null)
-  /** The time flowing vector fields are drawn at, in cycles. */
-  const flowRef = React.useRef(0)
+  /** The particles of flowing vector fields: their ways in the frame painted last, and the time they are drawn at, in seconds. */
+  const flowRef = React.useRef<{ streams: Stream[]; seconds: number; running: boolean }>({ streams: [], seconds: 0, running: false })
+  const layerRef = React.useRef(new StillLayer())
+  const repaintRef = React.useRef(true)
   const inputs = React.useRef({ view, slot, rows, engine, units, embedded })
   inputs.current = { view, slot, rows, engine, units, embedded }
 
-  /** Projects and paints the current frame for the camera at the canvas's size (on screen, or into an export). */
-  const paint = React.useCallback((ctx: CanvasRenderingContext2D, theme: Theme): void => {
+  /** Projects and paints what rests in the current frame, for the camera at the canvas's size. */
+  const paintStill = React.useCallback((ctx: CanvasRenderingContext2D, theme: Theme): void => {
     const size = sizeRef.current
     const { view, rows, engine, units } = inputs.current
     let records: SpaceRecord[] = []
     try {
-      records = engine ? engine.space(view.id, rows, size.width, size.height, cameraRef.current, flowRef.current) : []
+      records = engine ? engine.space(view.id, rows, size.width, size.height, cameraRef.current) : []
     } catch {
       records = []
     }
-    drawSpace(ctx, records, rows.map((row) => colorOf(row.color)), size, theme, view.axisNames, units, cameraRef.current.range, rows.map((row) => row.magnitude === false))
+    flowRef.current.streams = spaceStreams(records)
+    drawSpace(ctx, records, rows.map((row) => colorOf(row.color)), size, theme, view.axisNames, units, cameraRef.current.range, rows.map((row) => row.magnitude === false), rows.map((row) => flowRef.current.running && row.flow === true))
   }, [])
+
+  /** Paints the particles of flowing fields on top of it. */
+  const paintMoving = React.useCallback((ctx: CanvasRenderingContext2D, theme: Theme): void => {
+    const { rows } = inputs.current
+    const { streams, seconds, running } = flowRef.current
+    if (!running) return
+    const colors = rows.map((row) => colorOf(row.color))
+    drawFlow(ctx, streams, (index): FlowStyle => ({ color: colors[index] ?? theme.axis, shaded: rows[index]?.magnitude !== false, speed: rows[index]?.flowSpeed ?? 1 }), theme, seconds)
+  }, [])
+
+  /** The whole frame (on screen, or into an export). */
+  const paint = React.useCallback((ctx: CanvasRenderingContext2D, theme: Theme): void => {
+    paintStill(ctx, theme)
+    paintMoving(ctx, theme)
+  }, [paintStill, paintMoving])
 
   const draw = React.useCallback((): void => {
     frameRef.current = null
@@ -198,11 +209,24 @@ export const SpaceCanvas = ({ view, rows, engine, graph, slot, units, embedded =
     if (!canvas || !ctx || size.width <= 0 || size.height <= 0) return
     if (!inputs.current.embedded) noteCanvas(inputs.current.slot, { size, camera: cameraRef.current })
     const dpr = canvas.ownerDocument.defaultView?.devicePixelRatio || 1
+    const theme = readTheme(canvas)
+    // While particles run, the rest of the frame is kept and only they are drawn anew.
+    const still = flowRef.current.running ? layerRef.current.of(canvas, repaintRef.current, (layer) => {
+      layer.setTransform(dpr, 0, 0, dpr, 0, 0)
+      paintStill(layer, theme)
+    }) : null
+    repaintRef.current = false
+    if (still) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
+      ctx.drawImage(still, 0, 0)
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    paint(ctx, readTheme(canvas))
-  }, [paint])
+    if (!still) paintStill(ctx, theme)
+    paintMoving(ctx, theme)
+  }, [paintMoving, paintStill])
 
   const invalidate = React.useCallback((): void => {
+    repaintRef.current = true
     const view = canvasRef.current?.ownerDocument.defaultView
     if (frameRef.current === null && view) frameRef.current = view.requestAnimationFrame(draw)
   }, [draw])
@@ -238,20 +262,29 @@ export const SpaceCanvas = ({ view, rows, engine, graph, slot, units, embedded =
 
   React.useEffect(() => { invalidate() }, [rows, engine, units, invalidate])
 
-  // A visible vector field set to flow redraws the frame with the time, for as long as one is shown.
+  // A visible vector field set to flow runs its particles over the frame, for as long as one is shown.
   const flowing = React.useMemo(() => {
     if (!engine || !rows.some((row) => row.flow === true && !row.hidden)) return false
     const analyses = engine.analyze(view.id, rows)
     return rows.some((row, index) => row.flow === true && !row.hidden && analyses[index]?.kind === 'field3')
   }, [engine, rows, view.id])
   React.useEffect(() => {
-    const window = canvasRef.current?.ownerDocument.defaultView
-    if (!flowing || !window) return
-    return runFlow(window, (time) => {
-      flowRef.current = time
-      invalidate()
+    const canvas = canvasRef.current
+    if (!flowing || !canvas || prefersStill(canvas.ownerDocument.defaultView)) return
+    const flow = flowRef.current
+    flow.running = true
+    invalidate()
+    const stop = runFlow(canvas, (seconds) => {
+      flow.seconds = seconds
+      // Drawn at once, in this frame, unless the frame is about to be drawn anyway.
+      if (frameRef.current === null) draw()
     })
-  }, [flowing, invalidate])
+    return () => {
+      flow.running = false
+      stop()
+      invalidate()
+    }
+  }, [draw, flowing, invalidate])
 
   React.useEffect(() => {
     const wrap = wrapRef.current

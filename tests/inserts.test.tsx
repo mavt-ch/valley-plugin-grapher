@@ -53,8 +53,13 @@ describe('the insert bar templates', () => {
           expect(takesTables(view.id), `${view.id} table`).toBe(true)
           continue
         }
-        const rows = sheet(...(insert.needs ? [insert.needs] : []), insert.text)
+        const rows = sheet(...(insert.needs ? [insert.needs] : []), insert.text).map((row) => ({ ...row, system: insert.system }))
         const kind = engine.analyze(view.id, rows).at(-1)?.kind ?? 'empty'
+        for (const [system, form] of Object.entries(insert.forms ?? {}) as [NonNullable<Row['system']>, { text: string; select?: string }][]) {
+          const read = engine.analyze(view.id, sheet(form.text).map((row) => ({ ...row, system })))[0].kind
+          expect(NOT_DRAWN.has(read), `${system}: ${form.text} is ${read}`).toBe(false)
+          if (form.select) expect(form.text).toContain(form.select)
+        }
         expect(NOT_DRAWN.has(kind), `${view.id}: ${insert.text} is ${kind}`).toBe(false)
         if (insert.select) expect(insert.text).toContain(insert.select)
       }
@@ -67,7 +72,7 @@ describe('the insert bar templates', () => {
         for (const example of entry.examples ?? []) {
           if (example === 'table') continue
           const accepted = group.views.some((mode) => {
-            const kind = engine.analyze(mode, sheet(...(example.includes("f'") ? ['f(x) = x^3'] : []), example)).at(-1)?.kind
+            const kind = engine.analyze(mode, sheet(...(example.includes("f'") ? ['f(x) = x^3'] : []), example).map((row) => ({ ...row, system: group.system }))).at(-1)?.kind
             return kind !== undefined && kind !== 'error' && kind !== 'empty'
           })
           expect(accepted, `${group.id}: ${example}`).toBe(true)
@@ -83,7 +88,7 @@ describe('the insert bar', () => {
     render(<Sidebar />)
     const bar = await screen.findByRole('toolbar', { name: 'Insert' })
     expect(within(bar).getAllByRole('button').map((button) => button.getAttribute('aria-label'))).toEqual(viewOf('cartesian').inserts!.map((insert) => ({
-      sum: 'Insert a sum Σ', prod: 'Insert a product ∏', int: 'Insert an integral ∫', derivative: 'Insert a derivative f′(x)', tangent: 'Insert a tangent',
+      sum: 'Insert a sum Σ', prod: 'Insert a product ∏', int: 'Insert an integral ∫', derivative: 'Insert a derivative f′(x)', tangent: 'Insert a tangent', curve: 'Insert a parametric curve',
       piecewise: 'Insert a piecewise function', field: 'Insert a vector field', levels: 'Insert level curves of f(x, y)', table: 'Add a table of points'
     } as Record<string, string>)[insert.id]))
     fireEvent.click(within(bar).getByRole('button', { name: 'Insert a sum Σ' }))

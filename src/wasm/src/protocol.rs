@@ -1,10 +1,11 @@
 //! The text the JavaScript side exchanges with the module. Rows are separated by U+001E and fields by U+001F,
 //! which an expression never contains (the plugin strips both before encoding).
 //!
-//! In: `text, from, to, hidden, from2, to2, levels, step, floor, normal, table, cells, connect, flow` per row (the fields
+//! In: `text, from, to, hidden, from2, to2, levels, step, floor, normal, table, cells, connect, flow, system` per row (the fields
 //! after `hidden` are optional; `normal` is `0` when a tangent plane leaves out its normal vector; `table` is `1` for a
 //! table of points, whose `cells` are its x and y texts in turn, separated by U+001D; `connect` is `1` to join its points
-//! with a line; `flow` is `1` for a vector field whose arrows drift along it). Out, per row, a kind and its fields:
+//! with a line; `flow` is `1` for a vector field whose arrows drift along it; `system` is `cylindrical` or `spherical` for a row of the 3D
+//! sheet written in those coordinates). Out, per row, a kind and its fields:
 //! `empty` · `error key param missing,names` · `param name value slider` · `value number` · `function x|y` ·
 //! `definition name` · `polar from to` · `curve from to` · `point x y` · `implicit` · `surface x|y|z` ·
 //! `curve3 from to` · `point3 x y z` · `region strict|loose` · `cpoint re im name` · `csurface modulus|real` ·
@@ -15,9 +16,10 @@
 //! integral drawn as a solid on the 3D sheet, with its value) · `tangent slope intercept x y` (a tangent line
 //! and its point of contact) · `tplane gx gy a b c` (a tangent plane at (a, b, c) with the surface's partial derivatives) ·
 //! `table count bad missing` (a table or list of points: how many it draws, the cells that did not evaluate as
-//! `2 · row + column` and the undefined names they read, both comma-separated).
+//! `2 · row + column` and the undefined names they read, both comma-separated). A row whose own fields are wrong keeps its
+//! kind and adds, per field, U+001D and `field key param missing,names` (`field` is `from`, `to`, `from2`, `to2` or `step`).
 
-use crate::sheet::{MAX_TABLE_ROWS, Outcome, Plot, RowInput, Sheet};
+use crate::sheet::{MAX_TABLE_ROWS, Outcome, Plot, RowInput, Sheet, System, shown};
 
 pub const RECORD: char = '\u{1e}';
 pub const FIELD: char = '\u{1f}';
@@ -34,11 +36,16 @@ pub fn read_rows(text: &str) -> Vec<RowInput> {
             let (text, from, to, hidden, from2, to2) = (next(), next(), next(), next(), next(), next());
             let (levels, step, floor, normal) = (next(), next(), next(), next());
             let (table, cells, connect, flow) = (next(), next(), next(), next());
+            let system = match next().as_str() {
+                "cylindrical" => Some(System::Cylindrical),
+                "spherical" => Some(System::Spherical),
+                _ => None,
+            };
             let table = (table == "1").then(|| {
                 let cells: Vec<&str> = if cells.is_empty() { Vec::new() } else { cells.split(CELL).collect() };
                 cells.chunks(2).take(MAX_TABLE_ROWS).map(|pair| [pair[0].to_string(), pair.get(1).copied().unwrap_or_default().to_string()]).collect()
             });
-            RowInput { text, from, to, hidden: hidden == "1", from2, to2, levels, step, floor: floor == "1", hide_normal: normal == "0", table, connect: connect == "1", flow: flow == "1" }
+            RowInput { text, from, to, hidden: hidden == "1", from2, to2, system, levels, step, floor: floor == "1", hide_normal: normal == "0", table, connect: connect == "1", flow: flow == "1" }
         })
         .collect()
 }
@@ -61,7 +68,7 @@ pub fn write_outcomes(sheet: &Sheet) -> String {
         .map(|row| {
             let fields: Vec<String> = match &row.outcome {
                 Outcome::Empty => vec!["empty".into()],
-                Outcome::Error(error) => vec!["error".into(), error.key.into(), error.param.clone(), error.missing.join(",")],
+                Outcome::Error(error) => vec!["error".into(), error.key.into(), shown(&error.param), error.missing.join(",")],
                 Outcome::Parameter { name, value, slider } => vec!["param".into(), name.clone(), number(*value), if *slider { "1" } else { "0" }.into()],
                 Outcome::Value(value) => vec!["value".into(), number(*value)],
                 Outcome::Definition { name } => vec!["definition".into(), name.clone()],
@@ -97,7 +104,12 @@ pub fn write_outcomes(sheet: &Sheet) -> String {
                     vec!["coords".into(), names[*given].into(), names[u.coord].into(), names[v.coord].into(), number(u.from), number(u.to), number(v.from), number(v.to)]
                 }
             };
-            fields.join(&field)
+            let mut record = fields.join(&field);
+            for fault in &row.faults {
+                record.push(CELL);
+                record.push_str(&[fault.field, fault.error.key, &shown(&fault.error.param), &fault.error.missing.join(",")].join(&field));
+            }
+            record
         })
         .collect::<Vec<_>>()
         .join(&RECORD.to_string())
@@ -106,7 +118,7 @@ pub fn write_outcomes(sheet: &Sheet) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sheet::{Mode, analyze};
+    use crate::sheet::{Mode, analyze, analyze_in};
 
     #[test]
     fn rows_round_trip_through_the_text_protocol() {
@@ -126,11 +138,17 @@ mod tests {
     }
 
     #[test]
+    fn faults_follow_the_kind_of_their_row() {
+        let text = write_outcomes(&analyze(Mode::Cartesian, &read_rows("(cos t, sin t)\u{1f}q\u{1f}p\u{1f}0")));
+        assert_eq!(text, "curve\u{1f}0\u{1f}6.283185307179586\u{1d}from\u{1f}error.unknown\u{1f}q\u{1f}q\u{1d}to\u{1f}error.unknown\u{1f}p\u{1f}p");
+    }
+
+    #[test]
     fn surfaces_in_coordinates_read_a_second_range() {
         let rows = read_rows("r = 2\u{1f}\u{1f}π\u{1f}0\u{1f}-1\u{1f}3\u{1e}z = r^2\u{1f}\u{1f}\u{1f}0");
         assert_eq!((rows[0].from2.as_str(), rows[0].to2.as_str()), ("-1", "3"));
         assert!(rows[1].from2.is_empty() && rows[1].to2.is_empty());
-        let text = write_outcomes(&analyze(Mode::Cylindrical, &rows));
+        let text = write_outcomes(&analyze_in(System::Cylindrical, &rows));
         let records: Vec<&str> = text.split(RECORD).collect();
         assert!(records[0].starts_with("coords\u{1f}r\u{1f}φ\u{1f}z\u{1f}0\u{1f}3.14159"), "{}", records[0]);
         assert!(records[0].ends_with("\u{1f}-1\u{1f}3"));
@@ -145,7 +163,7 @@ mod tests {
         assert_eq!(tables[0].table.as_ref().unwrap()[2], ["5".to_string(), String::new()]);
         assert!(tables[0].connect && !tables[1].connect && tables[1].table.as_ref().is_some_and(Vec::is_empty));
         assert_eq!(write_outcomes(&analyze(Mode::Cartesian, &tables)), "table\u{1f}1\u{1f}3\u{1f}k\u{1e}table\u{1f}0\u{1f}\u{1f}");
-        let sphere = write_outcomes(&analyze(Mode::Spherical, &read_rows("φ = π/4")));
+        let sphere = write_outcomes(&analyze_in(System::Spherical, &read_rows("φ = π/4")));
         assert_eq!(sphere, "coords\u{1f}φ\u{1f}θ\u{1f}ρ\u{1f}0\u{1f}6.283185307179586\u{1f}0\u{1f}Infinity");
     }
 }

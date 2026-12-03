@@ -1,6 +1,6 @@
 import { React } from './runtime'
 import type { KeyboardEvent, PointerEvent, ReactElement } from 'react'
-import { axisX, axisY, drawHover, drawLabel, drawMarkers, findHit, formatPoint, paintPlane, pixelsX, pixelsY, readTheme, toScreenX, toScreenY, type Hover, type Size, type Theme } from './draw'
+import { colorOf, axisX, axisY, drawHover, drawLabel, drawMarkers, findHit, formatPoint, paintPlane, pixelsX, pixelsY, readTheme, toScreenX, toScreenY, type Hover, type Size, type Theme } from './draw'
 import { NOTICE_SECONDS, onExportNotice, registerExporter, renderPng, renderSvg, type ExportNotice } from './exporting'
 import { MARKER, type Marker, type PlotEngine, type RowAnalysis, type SamplePath, type Viewport } from './engine'
 import { Fit, Minus, Plus } from './icons'
@@ -8,7 +8,7 @@ import { uiText } from './localization'
 import { MAIN_GRAPH, SCALE_AXES, graphIdOf, scaleOf, unitsOf, type AxisScale, type AxisUnits, type Row } from './model'
 import { getStore, useGrapher } from './store'
 import { noteCanvas } from './details'
-import { runFlow } from './animate'
+import { StillLayer, drawFlow, planeStreams, prefersStill, runFlow, type FlowStyle, type Stream } from './flow'
 import { SpaceCanvas } from './Space'
 import { AxisControls } from './AxisControls'
 import { viewOf, type PlaneView } from './views'
@@ -94,11 +94,12 @@ export const GraphCanvas = ({ view: plane, units, scale = 'linear', rows, analys
   const sizeRef = React.useRef<Size>({ width: 0, height: 0 })
   const viewRef = React.useRef<Viewport | null>(embedded ? null : store.viewports[slot] ?? null)
   const pathsRef = React.useRef<SamplePath[]>([])
-  /** The time flowing vector fields are sampled at, in cycles. */
-  const flowRef = React.useRef(0)
+  /** The particles of flowing vector fields: their ways, sampled with the paths, and the time they are drawn at, in seconds. */
+  const flowRef = React.useRef<{ streams: Stream[]; seconds: number; running: boolean }>({ streams: [], seconds: 0, running: false })
+  const layerRef = React.useRef(new StillLayer())
   const pointerRef = React.useRef<{ x: number; y: number } | null>(null)
   const dragRef = React.useRef<{ id: number; x: number; y: number; view: Viewport } | null>(null)
-  const frameRef = React.useRef<{ id: number | null; resample: boolean }>({ id: null, resample: true })
+  const frameRef = React.useRef<{ id: number | null; resample: boolean; repaint: boolean }>({ id: null, resample: true, repaint: true })
   const inputs = React.useRef({ plane, units, axes, mode, slot, rows, analyses, engine, embedded })
   inputs.current = { plane, units, axes, mode, slot, rows, analyses, engine, embedded }
   /** Markers: computed per row on demand and kept until the next resample (pan, zoom, any row or slider change). */
@@ -197,14 +198,21 @@ export const GraphCanvas = ({ view: plane, units, scale = 'linear', rows, analys
     return { row: hit.row, sx: hit.sx, sy: hit.sy, wx: hit.wx, wy: hit.wy, parameter }
   }, [])
 
-  /** Paints the current frame. An export paints the same frame without the pointer: no readout, no hover or selection
-   * markers, only the pinned markers with their labels. */
-  const paint = React.useCallback((ctx: CanvasRenderingContext2D, theme: Theme, exporting: boolean): void => {
+  /** Paints what rests: the grid, the graphs and the arrows. */
+  const paintStill = React.useCallback((ctx: CanvasRenderingContext2D, theme: Theme): void => {
     const { plane, units, rows, analyses } = inputs.current
+    if (viewRef.current) paintPlane(ctx, plane, units, rows, analyses, pathsRef.current, viewRef.current, sizeRef.current, theme, flowRef.current.running)
+  }, [])
+
+  /** Paints what moves on top of it: the particles, then the markers and the pointer's readout. An export paints the same
+   * frame without the pointer: no readout, no hover or selection markers, only the pinned markers with their labels. */
+  const paintMoving = React.useCallback((ctx: CanvasRenderingContext2D, theme: Theme, exporting: boolean): void => {
+    const { plane, rows } = inputs.current
     const size = sizeRef.current
-    const view = viewRef.current
-    if (!view) return
-    const colors = paintPlane(ctx, plane, units, rows, analyses, pathsRef.current, view, size, theme)
+    if (!viewRef.current) return
+    const colors = rows.map((row) => colorOf(row.color))
+    const { streams, seconds, running } = flowRef.current
+    if (running) drawFlow(ctx, streams, (index): FlowStyle => ({ color: colors[index] ?? theme.axis, shaded: rows[index]?.magnitude !== false, speed: rows[index]?.flowSpeed ?? 1 }), theme, seconds)
     // While the button is down, markers and the readout stay until the pointer moves: a click must not make them blink.
     const drag = dragRef.current
     const pointer = !exporting && pointerRef.current && !(drag && Math.hypot(pointerRef.current.x - drag.x, pointerRef.current.y - drag.y) >= 4) ? pointerRef.current : null
@@ -217,6 +225,11 @@ export const GraphCanvas = ({ view: plane, units, scale = 'linear', rows, analys
       : pointer ? hoverAt(pointer.x, pointer.y) : null
     if (hover && !onMarker?.pinned) drawHover(ctx, hover, colors[hover.row] ?? theme.axis, size, theme, plane.complex)
   }, [hoverAt, placeMarkers])
+
+  const paint = React.useCallback((ctx: CanvasRenderingContext2D, theme: Theme, exporting: boolean): void => {
+    paintStill(ctx, theme)
+    paintMoving(ctx, theme, exporting)
+  }, [paintStill, paintMoving])
 
   /** The view and the sampled paths for the current size, resampled when the view or the rows changed since the last frame. */
   const prepare = React.useCallback((): void => {
@@ -231,10 +244,11 @@ export const GraphCanvas = ({ view: plane, units, scale = 'linear', rows, analys
     frame.resample = false
     generationRef.current += 1
     try {
-      pathsRef.current = engine ? engine.sample(mode, rows, size.width, size.height, view, flowRef.current) : []
+      pathsRef.current = engine ? engine.sample(mode, rows, size.width, size.height, view) : []
     } catch {
       pathsRef.current = []
     }
+    flowRef.current.streams = planeStreams(pathsRef.current)
   }, [])
 
   const draw = React.useCallback((): void => {
@@ -246,13 +260,26 @@ export const GraphCanvas = ({ view: plane, units, scale = 'linear', rows, analys
     if (!canvas || !ctx || size.width <= 0 || size.height <= 0) return
     prepare()
     const dpr = canvas.ownerDocument.defaultView?.devicePixelRatio || 1
+    const theme = readTheme(canvas)
+    // While particles run, the rest of the frame is kept and only they are drawn anew.
+    const still = flowRef.current.running ? layerRef.current.of(canvas, frame.repaint, (layer) => {
+      layer.setTransform(dpr, 0, 0, dpr, 0, 0)
+      paintStill(layer, theme)
+    }) : null
+    frame.repaint = false
+    if (still) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
+      ctx.drawImage(still, 0, 0)
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    paint(ctx, readTheme(canvas), false)
-  }, [paint, prepare])
+    if (!still) paintStill(ctx, theme)
+    paintMoving(ctx, theme, false)
+  }, [paintMoving, paintStill, prepare])
 
-  const invalidate = React.useCallback((resample: boolean): void => {
+  const invalidate = React.useCallback((resample: boolean, repaint = true): void => {
     const frame = frameRef.current
     frame.resample ||= resample
+    frame.repaint ||= repaint
     const view = canvasRef.current?.ownerDocument.defaultView
     if (frame.id === null && view) frame.id = view.requestAnimationFrame(draw)
   }, [draw])
@@ -297,16 +324,25 @@ export const GraphCanvas = ({ view: plane, units, scale = 'linear', rows, analys
   React.useEffect(() => { invalidate(false) }, [units, invalidate])
   React.useEffect(() => { invalidate(true) }, [axes, invalidate])
 
-  // A visible vector field set to flow resamples the graph with the time, for as long as one is shown.
+  // A visible vector field set to flow runs its particles over the frame, for as long as one is shown.
   const flowing = rows.some((row, index) => row.flow === true && !row.hidden && analyses[index]?.kind === 'field')
   React.useEffect(() => {
-    const view = canvasRef.current?.ownerDocument.defaultView
-    if (!flowing || !view) return
-    return runFlow(view, (time) => {
-      flowRef.current = time
-      invalidate(true)
+    const canvas = canvasRef.current
+    if (!flowing || !canvas || prefersStill(canvas.ownerDocument.defaultView)) return
+    const flow = flowRef.current
+    flow.running = true
+    invalidate(false)
+    const stop = runFlow(canvas, (seconds) => {
+      flow.seconds = seconds
+      // Drawn at once, in this frame, unless the frame is about to be drawn anyway.
+      if (frameRef.current.id === null) draw()
     })
-  }, [flowing, invalidate])
+    return () => {
+      flow.running = false
+      stop()
+      invalidate(false)
+    }
+  }, [draw, flowing, invalidate])
 
   React.useEffect(() => {
     const wrap = wrapRef.current
@@ -375,7 +411,7 @@ export const GraphCanvas = ({ view: plane, units, scale = 'linear', rows, analys
       setView({ ...view, cx: view.cx - (at.x - drag.x) / pixelsX(view), cy: view.cy + (at.y - drag.y) / pixelsY(view) })
       return
     }
-    invalidate(false)
+    invalidate(false, false)
   }
 
   /** A click (no drag) on a marker pins or unpins its label; on a curve y = f(x) it selects the curve, so its markers stay;

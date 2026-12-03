@@ -47,6 +47,13 @@ fn starts_with(letters: &[char], word: &str) -> bool {
     word.chars().count() <= letters.len() && word.chars().zip(letters).all(|(a, b)| a == b.to_ascii_lowercase())
 }
 
+/// Whether a run of letters is one known word rather than a product of names.
+fn is_word(letters: &str) -> bool {
+    let word = letters.to_ascii_lowercase();
+    let word = word.as_str();
+    NAMES.iter().any(|(name, _)| *name == word) || GREEK.iter().any(|(name, _)| *name == word) || SPECIAL.contains(&word) || ["infinity", "inf", "deg"].contains(&word)
+}
+
 fn split_word(letters: &[char], tokens: &mut Vec<Tok>) {
     let mut at = 0;
     while at < letters.len() {
@@ -148,6 +155,21 @@ pub fn tokenize(source: &str) -> Result<Vec<Tok>, MathError> {
         if c == 'Σ' {
             tokens.push(Tok::Ident("sum".into()));
             i += 1;
+            continue;
+        }
+        // A backslash before a known word (`\pi`, `\sin`) is how LaTeX spells it.
+        if c == '\\' {
+            let word: String = chars[i + 1..].iter().copied().take_while(char::is_ascii_alphabetic).collect();
+            match word.as_str() {
+                "cdot" | "times" => tokens.push(Tok::Op('*')),
+                "infty" => tokens.push(Tok::Ident("∞".into())),
+                _ if is_word(&word) => {
+                    i += 1;
+                    continue;
+                }
+                _ => return Err(MathError::new("error.unexpected", format!("\\{word}"))),
+            }
+            i += 1 + word.len();
             continue;
         }
         if is_letter(c) {
@@ -323,6 +345,9 @@ mod tests {
         assert_eq!(idents("x2 + 3x"), ["x", "^", "2", "+", "3", "x"]);
         assert_eq!(idents("x10"), ["x", "10"]);
         assert_eq!(idents("a2"), ["a", "2"]);
+        assert_eq!(idents(r"2\pi \cdot \sin\theta + \infty \times \sqrt{x}"), ["2", "π", "*", "sin", "θ", "+", "∞", "*", "sqrt", "(", "x", ")"]);
+        assert_eq!(tokenize(r"\frac{1}{2}"), Err(MathError::new("error.unexpected", r"\frac")));
+        assert!(tokenize(r"\p").is_err() && tokenize("\\").is_err());
         assert_eq!(idents("30°"), ["30", "°"]);
         assert_eq!(idents("30deg"), ["30", "°"]);
         assert_eq!(idents("INF + ∞"), ["∞", "+", "∞"]);

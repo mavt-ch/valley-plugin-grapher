@@ -20,9 +20,18 @@ export interface RowError {
   missing: string[]
 }
 
+/** The fields under a row that hold an expression of their own. */
+export type RowField = 'from' | 'to' | 'from2' | 'to2' | 'step'
+
+/** What is wrong with one of a row's fields; the row keeps its kind. A row with a wrong range is not drawn. */
+export interface RowFault extends RowError {
+  field: RowField
+}
+
 export interface RowAnalysis {
   kind: RowKind
   error?: RowError
+  faults?: RowFault[]
   /** Parameter or function name; for `contour` rows the function whose level curves they are. */
   name?: string
   value?: number
@@ -55,8 +64,8 @@ export interface RowAnalysis {
   missing?: string[]
 }
 
-/** `contour` paths are level curves whose points carry their level as the parameter; `arrow` paths are a vector field's arrows: tail and head, the tail's parameter |F|, the head's |F| relative to the view's reference (0–1). */
-export type PathKind = 'line' | 'point' | 'region' | 'arrow' | 'contour'
+/** `contour` paths are level curves whose points carry their level as the parameter; `arrow` paths are a vector field's arrows: tail and head, the tail's parameter |F|, the head's |F| relative to the view's reference (0–1); `stream` paths are the ways of a flowing field's particles (see `flow.ts`), their particle's start in the cycle in place of the world x. */
+export type PathKind = 'line' | 'point' | 'region' | 'arrow' | 'contour' | 'stream'
 
 export interface SamplePath {
   row: number
@@ -102,13 +111,12 @@ export interface Marker {
 
 export const MARKER = { zero: 1, minimum: 2, maximum: 4, intersection: 8 } as const
 
-export const SPACE = { polygon: 0, segment: 1, point: 2, huePolygon: 3, arrow: 4, contour: 5, vector: 6, box: 10, grid: 11, gridMajor: 12, axis: 13, tick: 14, axisName: 15 } as const
+export const SPACE = { polygon: 0, segment: 1, point: 2, huePolygon: 3, arrow: 4, contour: 5, vector: 6, stream: 7, box: 10, grid: 11, gridMajor: 12, axis: 13, tick: 14, axisName: 15 } as const
 
 export interface PlotEngine {
   analyze(mode: Mode, rows: readonly Row[]): RowAnalysis[]
-  /** `time` (in cycles, see `FLOW_SECONDS`) places the arrows of flowing vector fields. */
-  space(mode: Mode, rows: readonly Row[], width: number, height: number, camera: Camera, time?: number): SpaceRecord[]
-  sample(mode: Mode, rows: readonly Row[], width: number, height: number, view: Viewport, time?: number): SamplePath[]
+  space(mode: Mode, rows: readonly Row[], width: number, height: number, camera: Camera): SpaceRecord[]
+  sample(mode: Mode, rows: readonly Row[], width: number, height: number, view: Viewport): SamplePath[]
   /** `f(value)` of a function row, for tracing under the pointer. */
   evaluate(mode: Mode, rows: readonly Row[], row: number, value: number): number
   /** Zeros, extrema and intersections of a `y = f(x)` row in the viewport. */
@@ -124,58 +132,70 @@ interface PlotExports {
   plot_eval(row: number, value: number): number
   plot_space(width: number, height: number, yaw: number, pitch: number, range: number): number
   plot_markers(row: number, width: number, height: number, cx: number, cy: number, scale: number, axes: number): number
-  plot_flow(time: number): void
 }
 
-const EXPORTS: (keyof PlotExports)[] = ['plot_input', 'plot_analyze', 'plot_text', 'plot_sample', 'plot_samples', 'plot_eval', 'plot_space', 'plot_markers', 'plot_flow']
+const EXPORTS: (keyof PlotExports)[] = ['plot_input', 'plot_analyze', 'plot_text', 'plot_sample', 'plot_samples', 'plot_eval', 'plot_space', 'plot_markers']
 const clean = (value: string): string => value.replace(/[\u001d\u001e\u001f]/g, ' ')
 
-/** One record per row; a table sends its cells (decimal commas read as points) instead of the text. The last field marks a
- * vector field whose arrows flow. */
+/** One record per row; a table sends its cells (decimal commas read as points) instead of the text. The last fields mark a
+ * vector field whose arrows flow and the coordinates a row of the 3D view is written in. */
 export function encodeRows(rows: readonly Row[]): string {
   return rows.map((row) => {
     const cells = row.table ? row.table.cells.flatMap(([x, y]) => [clean(cellText(x)), clean(cellText(y))]).join(CELL) : ''
-    return [row.table ? '' : clean(row.text), clean(row.from), clean(row.to), row.hidden ? '1' : '0', clean(row.from2), clean(row.to2), row.levels === undefined ? '' : String(row.levels), clean(row.step ?? ''), row.floor ? '1' : '0', row.normal === false ? '0' : '1', row.table ? '1' : '', cells, row.connect ? '1' : '0', row.flow ? '1' : '0'].join(FIELD)
+    return [row.table ? '' : clean(row.text), clean(row.from), clean(row.to), row.hidden ? '1' : '0', clean(row.from2), clean(row.to2), row.levels === undefined ? '' : String(row.levels), clean(row.step ?? ''), row.floor ? '1' : '0', row.normal === false ? '0' : '1', row.table ? '1' : '', cells, row.connect ? '1' : '0', row.flow ? '1' : '0', row.system ?? ''].join(FIELD)
   }).join(RECORD)
 }
 
 export function decodeOutcomes(text: string, count: number): RowAnalysis[] {
   const records = count ? text.split(RECORD) : []
   return Array.from({ length: count }, (_, index): RowAnalysis => {
-    const [kind = 'empty', a = '', b = '', c = '', ...rest] = (records[index] ?? 'empty').split(FIELD)
-    switch (kind) {
-      case 'error': return { kind, error: { key: a, param: b, missing: c ? c.split(',') : [] } }
-      case 'param': return { kind, name: a, value: Number(b), slider: c === '1' }
-      case 'value': return { kind, value: Number(a) }
-      case 'function': return { kind, axis: a === 'y' ? 'y' : 'x' }
-      case 'surface': return { kind, axis: a === 'x' ? 'x' : a === 'y' ? 'y' : 'z' }
-      case 'curve3': return { kind, from: Number(a), to: Number(b) }
-      case 'point3': return { kind, x: Number(a), y: Number(b), z: Number(c) }
-      case 'region': return { kind, strict: a === 'strict' }
-      case 'cpoint': return { kind, x: Number(a), y: Number(b), ...(c ? { name: c } : {}) }
-      case 'csurface': return { kind }
-      case 'coords': return { kind, given: a, over: [b, c], from: Number(rest[0]), to: Number(rest[1]), from2: Number(rest[2]), to2: Number(rest[3]) }
-      case 'psurface': return { kind, over: ['u', 'v'], from: Number(a), to: Number(b), from2: Number(c), to2: Number(rest[0]) }
-      case 'definition':
-      case 'contour': return { kind, name: a }
-      case 'polar':
-      case 'curve': return { kind, from: Number(a), to: Number(b) }
-      case 'point': return { kind, x: Number(a), y: Number(b) }
-      case 'integral': return { kind, value: Number(a), from: Number(b), to: Number(c) }
-      case 'volume': return { kind, value: Number(a), triple: b === '3' }
-      case 'tangent': return { kind, slope: Number(a), intercept: Number(b), x: Number(c), y: Number(rest[0]) }
-      case 'table': return { kind, count: Number(a), bad: b ? b.split(',').map(Number) : [], missing: c ? c.split(',') : [] }
-      case 'tplane': return { kind, gradient: [Number(a), Number(b)], x: Number(c), y: Number(rest[0]), z: Number(rest[1]) }
-      case 'implicit':
-      case 'implicit3':
-      case 'field':
-      case 'field3': return { kind }
-      default: return { kind: 'empty' }
-    }
+  const [record = 'empty', ...faults] = (records[index] ?? 'empty').split(CELL)
+  const analysis = decodeOutcome(record)
+  if (!faults.length) return analysis
+  return {
+    ...analysis,
+    faults: faults.map((fault): RowFault => {
+      const [field = '', key = '', param = '', missing = ''] = fault.split(FIELD)
+      return { field: field as RowField, key, param, missing: missing ? missing.split(',') : [] }
+    })
+  }
   })
 }
 
-const PATH_KINDS: Partial<Record<number, PathKind>> = { 0: 'line', 1: 'point', 2: 'contour', 3: 'region', 4: 'arrow' }
+function decodeOutcome(record: string): RowAnalysis {
+  const [kind = 'empty', a = '', b = '', c = '', ...rest] = record.split(FIELD)
+  switch (kind) {
+    case 'error': return { kind, error: { key: a, param: b, missing: c ? c.split(',') : [] } }
+    case 'param': return { kind, name: a, value: Number(b), slider: c === '1' }
+    case 'value': return { kind, value: Number(a) }
+    case 'function': return { kind, axis: a === 'y' ? 'y' : 'x' }
+    case 'surface': return { kind, axis: a === 'x' ? 'x' : a === 'y' ? 'y' : 'z' }
+    case 'curve3': return { kind, from: Number(a), to: Number(b) }
+    case 'point3': return { kind, x: Number(a), y: Number(b), z: Number(c) }
+    case 'region': return { kind, strict: a === 'strict' }
+    case 'cpoint': return { kind, x: Number(a), y: Number(b), ...(c ? { name: c } : {}) }
+    case 'csurface': return { kind }
+    case 'coords': return { kind, given: a, over: [b, c], from: Number(rest[0]), to: Number(rest[1]), from2: Number(rest[2]), to2: Number(rest[3]) }
+    case 'psurface': return { kind, over: ['u', 'v'], from: Number(a), to: Number(b), from2: Number(c), to2: Number(rest[0]) }
+    case 'definition':
+    case 'contour': return { kind, name: a }
+    case 'polar':
+    case 'curve': return { kind, from: Number(a), to: Number(b) }
+    case 'point': return { kind, x: Number(a), y: Number(b) }
+    case 'integral': return { kind, value: Number(a), from: Number(b), to: Number(c) }
+    case 'volume': return { kind, value: Number(a), triple: b === '3' }
+    case 'tangent': return { kind, slope: Number(a), intercept: Number(b), x: Number(c), y: Number(rest[0]) }
+    case 'table': return { kind, count: Number(a), bad: b ? b.split(',').map(Number) : [], missing: c ? c.split(',') : [] }
+    case 'tplane': return { kind, gradient: [Number(a), Number(b)], x: Number(c), y: Number(rest[0]), z: Number(rest[1]) }
+    case 'implicit':
+    case 'implicit3':
+    case 'field':
+    case 'field3': return { kind }
+    default: return { kind: 'empty' }
+  }
+}
+
+const PATH_KINDS: Partial<Record<number, PathKind>> = { 0: 'line', 1: 'point', 2: 'contour', 3: 'region', 4: 'arrow', 5: 'stream' }
 
 export function decodePaths(data: Float64Array): SamplePath[] {
   const paths: SamplePath[] = []
@@ -243,16 +263,14 @@ export function createPlotEngine(exports: PlotExports, memory: WebAssembly.Memor
   }
   return {
     analyze: load,
-    sample(mode, rows, width, height, view, time = 0) {
+    sample(mode, rows, width, height, view) {
       load(mode, rows)
-      exports.plot_flow(time)
       const count = exports.plot_sample(width, height, view.cx, view.cy, view.scale, view.axes ?? 0)
       const at = exports.plot_samples()
       return decodePaths(new Float64Array(memory.buffer, at, count).slice())
     },
-    space(mode, rows, width, height, camera, time = 0) {
+    space(mode, rows, width, height, camera) {
       load(mode, rows)
-      exports.plot_flow(time)
       const count = exports.plot_space(width, height, camera.yaw, camera.pitch, camera.range)
       const at = exports.plot_samples()
       return decodeSpace(new Float64Array(memory.buffer, at, count).slice())

@@ -2,9 +2,10 @@
  * ```grapher``` code block — a live graph in a note.
  *
  *   ```grapher
- *   view: polar             (cartesian | polar | parametric | 3d | cylindrical | spherical | complex | complex-3d)
+ *   view: polar             (cartesian | polar | 3d | cylindrical | spherical | complex | complex-3d; cylindrical and
+ *                            spherical are 3d with every row in those coordinates)
  *   units: pi               (decimal | pi | degrees | scientific: the axis labels)
- *   scale: log-y            (linear | log-x | log-y | log: logarithmic axes; Cartesian and parametric views)
+ *   scale: log-y            (linear | log-x | log-y | log: logarithmic axes; the Cartesian view)
  *   height: 320             (pixels, 160 to 800)
  *   center: 0, 0            (flat views: the point in the middle)
  *   span: 12                (flat views: the units across the width)
@@ -16,7 +17,8 @@
  *
  * Every other line is one expression, written as in the sidebar. Options follow it after `;`: a range (`0 .. 4π`, a
  * second one for a surface over two coordinates, each optionally named as in `t = 0 .. 4π`), a palette colour or
- * `#rrggbb`, `slider min .. max`, `step n`, `hidden`, `floor`, `flow` and `connect`. Sliders under the graph move and
+ * `#rrggbb`, `slider min .. max`, `step n`, `hidden`, `floor`, `flow` (`flow 2`, `flow ½` for its speed), `connect` and, in 3D, the row's coordinates
+ * (`xyz`, `cylindrical` or `spherical`). Sliders under the graph move and
  * play; nothing in the block is saved, and Open in Grapher copies it into a new graph tab.
  */
 import type { FC, ReactElement } from 'react'
@@ -24,6 +26,8 @@ import { DEFAULT_PALETTE, paletteRef } from '@valley/plugin-sdk/palette'
 import codeBlockExamples from './codeBlockExamples.json'
 import { React, api } from './runtime'
 import { uiText } from './localization'
+import { isSystem, type System } from './coordinates'
+import { LEGACY_VIEWS, legacyView } from './legacyViews'
 import { DEFAULT_ANIMATION, SCALE_AXES, createRow, filled, type AxisScale, type AxisUnits, type Mode, type Row } from './model'
 import { MODES, viewOf, type PlaneView, type SpaceView } from './views'
 import { getStore, useGrapher } from './store'
@@ -32,6 +36,7 @@ import { SpaceCanvas } from './Space'
 import { SliderAnimator, snap, startMotion } from './animate'
 import { parseBound, sliderText } from './Sidebar'
 import { Pause, Play } from './icons'
+import { formatNumber } from './ticks'
 import type { Size } from './draw'
 import type { RowAnalysis, Viewport } from './engine'
 
@@ -59,6 +64,7 @@ export interface GrapherFenceSpec {
 
 const VIEW_NAMES: Record<string, Mode> = {
   ...Object.fromEntries(MODES.map((mode) => [mode.toLowerCase(), mode])),
+  ...Object.fromEntries(Object.entries(LEGACY_VIEWS).map(([id, view]) => [id, view.into])),
   '2d': 'cartesian',
   '3d': 'space',
   'complex-3d': 'complexSpace',
@@ -80,6 +86,8 @@ const SLIDER = /^slider\s*:?\s*(.+?)\s*(?:\.\.|…)\s*(.+)$/i
 const STEP = /^step\s*:?\s*(.+)$/i
 const COLOR = /^(?:colou?r\s*:?\s*)?(#[0-9a-f]{6}|#[0-9a-f]{3}|[a-z][a-z-]*)$/i
 const FLAGS = ['hidden', 'floor', 'flow', 'connect'] as const
+/** `flow`, or `flow 2` and `flow ½` for its speed. */
+const FLOW = /^flow\s*:?\s*(½|0?[.,]5|1|2)\s*[×x]?$/i
 
 const positive = (text: string): number | null => {
   const value = parseBound(text)
@@ -92,6 +100,7 @@ export function parseGrapherFence(code: string): GrapherFenceSpec {
   const settings: Record<string, string> = {}
   const rows: Row[] = []
   const lines: number[] = []
+  const coordinates = new Map<Row, System | undefined>()
   code.split(/\r?\n/).forEach((source, index) => {
     const line = index + 1
     if (!source.trim()) return
@@ -113,6 +122,12 @@ export function parseGrapherFence(code: string): GrapherFenceSpec {
       const color = COLOR.exec(option)
       if ((FLAGS as readonly string[]).includes(lower)) {
         Object.assign(row, { [lower]: true })
+      } else if (FLOW.test(option)) {
+        const speed = FLOW.exec(option)![1]
+        row.flow = true
+        if (speed !== '1') row.flowSpeed = speed === '2' ? 2 : 0.5
+      } else if (isSystem(lower) || lower === 'xyz') {
+        coordinates.set(row, isSystem(lower) ? lower : undefined)
       } else if (slider) {
         const min = parseBound(slider[1])
         const max = parseBound(slider[2])
@@ -138,10 +153,16 @@ export function parseGrapherFence(code: string): GrapherFenceSpec {
   })
 
   let mode: Mode = 'cartesian'
-  if (settings.view !== undefined) {
-    const named = VIEW_NAMES[settings.view.toLowerCase().replace(/\s+/g, '-')]
+  const viewName = settings.view?.toLowerCase().replace(/\s+/g, '-')
+  const legacy = legacyView(viewName)
+  if (settings.view !== undefined && viewName !== undefined) {
+    const named = VIEW_NAMES[viewName]
     if (named) mode = named
     else problems.push({ key: 'fence.unknownView', args: { value: settings.view } })
+  }
+  for (const row of rows) {
+    const system = coordinates.has(row) ? coordinates.get(row) : legacy?.system
+    if (system && mode === 'space') row.system = system
   }
   const view = viewOf(mode)
   let units: AxisUnits = view.canvas === 'plane' ? view.units : 'decimal'
@@ -174,7 +195,7 @@ export function parseGrapherFence(code: string): GrapherFenceSpec {
   }
   const span = settings.span === undefined ? null : positive(settings.span)
   if (settings.span !== undefined && span === null) problems.push({ key: 'fence.badSetting', args: { key: 'span' } })
-  const range = settings.range === undefined ? null : positive(settings.range)
+  const range = settings.range === undefined ? legacy?.homeRange ?? null : positive(settings.range)
   if (settings.range !== undefined && range === null) problems.push({ key: 'fence.badSetting', args: { key: 'range' } })
   if (!rows.some(filled)) problems.push({ key: 'fence.empty', args: {} })
   return { mode, units, scale, height, center, span, range, rows, lines, problems }
@@ -245,7 +266,7 @@ const FenceSlider = ({ row, name, value, change }: { row: Row; name: string; val
           change(sliderText(name, Number(event.target.value), step))
         }}
       />
-      <span className="grapher-fence-slider-value">{sliderText(name, value, step).slice(name.length + 3)}</span>
+      <span className="grapher-fence-slider-value">{formatNumber(value, 6)}</span>
     </div>
   )
 }
@@ -272,8 +293,9 @@ export const GrapherFence: FC<{ code: string }> = ({ code }) => {
   const messages = [
     ...spec.problems.map((problem) => uiText(problem.key, problem.args)),
     ...rows.flatMap((_, index) => {
-      const error = analyses[index]?.kind === 'error' ? analyses[index].error : undefined
-      return error ? [uiText('fence.line', { line: spec.lines[index], message: uiText(error.key, { name: error.param }) })] : []
+      const { kind, error, faults = [] } = analyses[index] ?? {}
+      const messages = new Set((kind === 'error' ? error ? [error] : [] : faults).map((found) => uiText(found.key, { name: found.param })))
+      return [...messages].map((message) => uiText('fence.line', { line: spec.lines[index], message }))
     })
   ]
   const Icon = view.icon

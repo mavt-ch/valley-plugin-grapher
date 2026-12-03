@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { COLORS, createRow, defaultDocument, moveRow, normalizeDocument, readColorOrder, scaleOf, unitsOf, withTrailingRow, type Bookmarks, type Row } from '../src/model'
 import { deleteGroup, definedByText, filedIn, folderMode, groupCount, moveBookmark, moveGroup, sameExpression } from '../src/bookmarks'
+import { holdsLegacyViews } from '../src/model'
+import { modeOf, nameDefinedBy, renameIn } from '../src/legacyViews'
 import { parseMath, tokenizeMath } from '../src/MathText'
 import { MODES, viewOf } from '../src/views'
 import { parseBound, sliderText } from '../src/Sidebar'
@@ -49,13 +51,13 @@ describe('sheets', () => {
   })
 
   it('keeps one folder per view, each with its own kernel mode', () => {
-    expect(MODES).toEqual(['cartesian', 'polar', 'parametric', 'space', 'cylindrical', 'spherical', 'complex', 'complexSpace'])
+    expect(MODES).toEqual(['cartesian', 'polar', 'space', 'complex', 'complexSpace'])
     expect(new Set(MODES.map((mode) => viewOf(mode).kernel)).size).toBe(MODES.length)
     expect(defaultDocument().sheets.complexSpace.map((row) => row.text)).toEqual(['w = (z^2 - 4) / 4', 'Re(z^2) / 5', '1 + 2i', ''])
     expect(normalizeDocument({ version: 1, sheets: {} }).sheets.complexSpace).toHaveLength(4)
   })
 
-  it('loads files written before the second range and the cylindrical view, and keeps both once saved', () => {
+  it('loads files written before the second range', () => {
     const older = normalizeDocument({ version: 1, mode: 'space', sheets: { space: [{ id: 'a', text: 'z = x y', color: 'palette:red', hidden: false, from: '', to: '', slider: { min: -10, max: 10, step: 0.1 } }] }, units: { space: 'pi' }, graphs: { tab: { mode: 'polar', sheets: {} } } })
     expect(older.mode).toBe('space')
     expect(older.sheets.space[0]).toMatchObject({ id: 'a', text: 'z = x y', from: '', to: '', from2: '', to2: '' })
@@ -64,20 +66,9 @@ describe('sheets', () => {
     expect([unitsOf(labelled, 'cartesian'), unitsOf(labelled, 'polar'), unitsOf(labelled, 'space')]).toEqual(['degrees', 'scientific', 'decimal'])
     // Logarithmic axes are kept on the views that offer them only.
     const scaled = normalizeDocument({ version: 1, mode: 'cartesian', sheets: {}, scales: { cartesian: 'log-y', parametric: 'log', polar: 'log', complex: 'log-x' }, graphs: { tab: { mode: 'cartesian', sheets: {}, scales: { cartesian: 'spiral' } } } })
-    expect([scaleOf(scaled, 'cartesian'), scaleOf(scaled, 'parametric'), scaleOf(scaled, 'polar'), scaleOf(scaled, 'complex')]).toEqual(['log-y', 'log', 'linear', 'linear'])
-    expect(scaled.scales).toEqual({ cartesian: 'log-y', parametric: 'log' })
+    expect([scaleOf(scaled, 'cartesian'), scaleOf(scaled, 'polar'), scaleOf(scaled, 'complex')]).toEqual(['log-y', 'linear', 'linear'])
+    expect(scaled.scales).toEqual({ cartesian: 'log-y' })
     expect(scaleOf(scaled.graphs.tab, 'cartesian')).toBe('linear')
-    expect(older.sheets.cylindrical.map((row) => row.text)).toEqual(['r = 1 + cos(φ)', 'z = φ / 2', ''])
-    expect(older.sheets.cylindrical[0]).toMatchObject({ from: '', to: '', from2: '-4', to2: '0' })
-    expect(older.graphs.tab.sheets.cylindrical).toHaveLength(3)
-    const saved = JSON.parse(JSON.stringify({ ...older, mode: 'cylindrical' })) as unknown
-    const again = normalizeDocument(saved)
-    expect(again.mode).toBe('cylindrical')
-    expect(again.sheets.cylindrical[1]).toMatchObject({ text: 'z = φ / 2', from: '', to: '', from2: '0', to2: '3' })
-    expect(viewOf('cylindrical')).toMatchObject({ canvas: 'space', kernel: 7, homeRange: 5 })
-    expect(older.sheets.spherical.map((row) => row.text)).toEqual(['ρ = 2', 'φ = π/4', ''])
-    expect(older.sheets.spherical[0]).toMatchObject({ from2: '0', to2: 'π/4' })
-    expect(viewOf('spherical')).toMatchObject({ canvas: 'space', kernel: 8, homeRange: 3 })
   })
 
   it('keeps the vector field shading choice only where it was made', () => {
@@ -98,6 +89,8 @@ describe('sheets', () => {
     expect(document.sheets.cartesian[0].flow).toBe(true)
     expect('flow' in document.sheets.cartesian[1]).toBe(false)
     expect('flow' in document.sheets.cartesian[2]).toBe(false)
+    const speeds = normalizeDocument({ version: 1, sheets: { cartesian: [2, 0.5, 1, 7, '2'].map((flowSpeed, at) => ({ id: `s${at}`, text: '(-y, x)', flow: true, flowSpeed })) } })
+    expect(speeds.sheets.cartesian.slice(0, 5).map((row) => row.flowSpeed)).toEqual([2, 0.5, undefined, undefined, undefined])
   })
 
   it('typesets double and triple integrals with one sign and one differential per variable', () => {
@@ -169,6 +162,8 @@ describe('sheets', () => {
   })
 
   it('typesets input the way it is read', () => {
+    expect(tokenizeMath('2\\pi \\cdot \\sin t').map((token) => token.v)).toEqual(['2', 'π', '·', 'sin', 't'])
+    expect(tokenizeMath('\\frac').map((token) => token.v)[0]).toBe('\\')
     expect(tokenizeMath('2xsin theta')).toEqual([{ t: 'num', v: '2' }, { t: 'id', v: 'x' }, { t: 'fn', v: 'sin' }, { t: 'id', v: 'θ' }])
     expect(tokenizeMath('log_2 x <= Re z')).toEqual([{ t: 'fn', v: 'log', sub: '2' }, { t: 'id', v: 'x' }, { t: 'op', v: '<=' }, { t: 'fn', v: 'real' }, { t: 'id', v: 'z' }])
     expect(parseMath('x^2/3')).toMatchObject({ k: 'frac', top: { k: 'pow', exp: { k: 'num', text: '2' } }, bottom: { k: 'num', text: '3' } })
@@ -274,6 +269,8 @@ describe('bookmarks', () => {
 describe('slider bounds', () => {
   it('accept partial typing only once it is a number', () => {
     expect(['', '-', '.', '0.', '-.', 'e'].map(parseBound)).toEqual([null, null, null, 0, null, null])
+    expect(['pi', '2pi', '-π/2', '2 * pi', '1/2', 'PI'].map(parseBound)).toEqual([Math.PI, 2 * Math.PI, -Math.PI / 2, 2 * Math.PI, 0.5, Math.PI])
+    expect(['p', '2p', '2*', '1/', '1/0', '*pi', 'pi2', '3 4'].map(parseBound)).toEqual(Array(8).fill(null))
     expect(['0.5', '-3', '−2', '1,5', '.25', '1e3'].map(parseBound)).toEqual([0.5, -3, -2, 1.5, 0.25, 1000])
   })
 })
@@ -305,5 +302,90 @@ describe('saved bookmarks and colours', () => {
     expect(readColorOrder(['cyan', 'cyan', 'Red!', 3, 'pink'])).toEqual(['cyan', 'pink'])
     expect(readColorOrder([])).toEqual([...COLORS])
     expect(readColorOrder('red')).toEqual([...COLORS])
+  })
+})
+
+describe('views that joined another one', () => {
+  const texts = (rows: readonly Row[]): string[] => rows.filter((row) => row.text).map((row) => row.text)
+  const read = (file: Record<string, unknown>) => normalizeDocument({ version: 1, ...file })
+  const PARAMETRIC = [{ id: 'p1', text: '(cos(3t), sin(2t))' }, { id: 'p2', text: '(0.2t cos t, 0.2t sin t)', from: '0', to: '6π' }]
+  const CYLINDRICAL = [{ id: 'c1', text: 'r = 1 + cos(φ)', from2: '-4', to2: '0' }, { id: 'c2', text: 'z = φ / 2', from2: '0', to2: '3' }]
+
+  it('drop their examples, unless the graph showed them', () => {
+    const fresh = read({ mode: 'cartesian', sheets: { parametric: PARAMETRIC, cylindrical: CYLINDRICAL } })
+    expect(texts(fresh.sheets.cartesian)).toEqual(['y = x^2 - 2', 'y = a x + b', 'a = 1', 'b = 0'])
+    expect(texts(fresh.sheets.space)).toEqual(texts(defaultDocument().sheets.space))
+    expect(Object.keys(fresh.sheets)).toEqual([...MODES])
+    const shown = read({ mode: 'cylindrical', sheets: { cylindrical: CYLINDRICAL } })
+    expect(shown.mode).toBe('space')
+    expect(shown.sheets.space.map((row) => [row.text, row.system, row.hidden, row.from2])).toEqual([['r = 1 + cos(φ)', 'cylindrical', false, '-4'], ['z = φ / 2', 'cylindrical', false, '0'], ['', 'cylindrical', false, '']])
+    expect(shown.cameras).toEqual({ 'main:space': { yaw: -0.6, pitch: 0.45, range: 5 } })
+  })
+
+  it('keep the picture: what was shown stays, the rest comes below it hidden', () => {
+    const document = read({
+      mode: 'parametric',
+      sheets: { cartesian: [{ id: 'a', text: 'y = m x' }, { id: 'b', text: 'm = 2' }], parametric: [{ id: 'a', text: '(m cos t, sin t)', to: 'pi' }, { id: 'c', text: 'm = 3' }, { id: 'd', text: 'f(x, y) = x y' }, { id: 'e', text: 'int(x, 0, 1)' }] },
+      units: { cartesian: 'degrees', parametric: 'pi' }, scales: { cartesian: 'log', parametric: 'log-x' },
+      cameras: { 'main:cartesian': { cx: 1, cy: 1, scale: 1 }, 'main:parametric': { cx: 7, cy: 8, scale: 9 } }
+    })
+    expect(document.mode).toBe('cartesian')
+    // The curve keeps its slider; the line's own m, which is another number, is told apart by a subscript.
+    expect(document.sheets.cartesian.map((row) => [row.text, row.hidden])).toEqual([
+      ['(m cos t, sin t)', false], ['m = 3', false], ['f(x, y) = x y', true], ['int(x, 0, 1)', true], ['y = m_{1} x', true], ['m_{1} = 2', false], ['', false]
+    ])
+    expect(document.sheets.cartesian[0].to).toBe('pi')
+    expect(new Set(document.sheets.cartesian.map((row) => row.id)).size).toBe(7)
+    expect(unitsOf(document, 'cartesian')).toBe('pi')
+    expect(scaleOf(document, 'cartesian')).toBe('log-x')
+    expect(document.cameras).toEqual({ 'main:cartesian': { cx: 7, cy: 8, scale: 9 } })
+    const other = read({ mode: 'cartesian', sheets: { cartesian: [{ id: 'a', text: 'y = x' }], parametric: [{ id: 'c', text: '(t, t)' }] }, units: { parametric: 'pi' }, cameras: { 'main:cartesian': { cx: 1, cy: 1, scale: 1 }, 'main:parametric': { cx: 7, cy: 8, scale: 9 } } })
+    expect(other.sheets.cartesian.map((row) => [row.text, row.hidden])).toEqual([['y = x', false], ['(t, t)', true], ['', false]])
+    expect(unitsOf(other, 'cartesian')).toBe('decimal')
+    expect(other.cameras).toEqual({ 'main:cartesian': { cx: 1, cy: 1, scale: 1 } })
+    // Examples give way to rows someone wrote.
+    const elsewhere = read({ mode: 'polar', sheets: { parametric: [{ id: 'c', text: '(t, t)' }] } })
+    expect(texts(elsewhere.sheets.cartesian)).toEqual(['(t, t)'])
+    expect(elsewhere.sheets.cartesian[0].hidden).toBe(false)
+  })
+
+  it('join 3D in their own coordinates, with the names 3D takes told apart', () => {
+    const document = read({
+      mode: 'spherical',
+      sheets: { space: [{ id: 'a', text: 'z = k x' }, { id: 'b', text: 'k = 2' }], spherical: [{ id: 'c', text: 'ρ = t + k' }, { id: 'd', text: 't = 1' }, { id: 'e', text: 'k = 2' }], cylindrical: [{ id: 'g', text: 'r = u', from2: 'u' }, { id: 'h', text: 'u = 5' }] }
+    })
+    expect(document.sheets.space.map((row) => [row.text, row.system, row.hidden])).toEqual([
+      ['ρ = t_{1} + k', 'spherical', false], ['t_{1} = 1', 'spherical', false], ['k = 2', 'spherical', false], ['z = k x', undefined, true], ['r = u_{1}', 'cylindrical', true], ['u_{1} = 5', 'cylindrical', false], ['', 'spherical', false]
+    ])
+    expect(document.sheets.space[4].from2).toBe('u_{1}')
+    expect(document.cameras).toEqual({ 'main:space': { yaw: -0.6, pitch: 0.45, range: 3 } })
+  })
+
+  it('carry their tabs, bookmarks and bookmark views along', () => {
+    const document = read({
+      mode: 'polar', graphs: { tab: { mode: 'cylindrical', sheets: { cylindrical: [{ id: 'a', text: 'r = 2' }] } } },
+      bookmarks: { groups: [], items: [{ id: 'b1', mode: 'parametric', row: { id: 'x', text: '(t, t)' } }, { id: 'b2', mode: 'spherical', row: { id: 'y', text: 'ρ = t' }, needs: [{ id: 'z', text: 't = 2' }] }] },
+      bookmarkViews: { main: { mode: 'spherical', shown: ['b2'] } }
+    })
+    expect(document.graphs.tab.mode).toBe('space')
+    expect(document.graphs.tab.sheets.space[0]).toMatchObject({ text: 'r = 2', system: 'cylindrical' })
+    expect(document.bookmarks?.items[0]).toMatchObject({ mode: 'cartesian', row: { text: '(t, t)' } })
+    expect(document.bookmarks?.items[1]).toMatchObject({ mode: 'space', row: { text: 'ρ = t_{1}', system: 'spherical' }, needs: [{ text: 't_{1} = 2' }] })
+    expect(document.bookmarkViews).toEqual({ main: { mode: 'space', shown: ['b2'] } })
+    expect([modeOf('parametric'), modeOf('spherical'), modeOf('polar'), modeOf('toString'), modeOf(7)]).toEqual(['cartesian', 'space', 'polar', null, null])
+    // A file in the new form is read as it is.
+    const again = normalizeDocument(JSON.parse(JSON.stringify(document)))
+    expect(again).toEqual(document)
+    expect([holdsLegacyViews(JSON.parse(JSON.stringify(document))), holdsLegacyViews({ version: 1, sheets: { parametric: [] } }), holdsLegacyViews({ version: 1, graphs: { a: { mode: 'spherical' } } })]).toEqual([false, true, true])
+  })
+
+  it('renames a name where the kernel reads it and nowhere else', () => {
+    expect(renameIn('2ax + sin a + atan(a) + a_2 + xay', 'a', 'a_1')).toBe('2a_{1}x + sin a_{1} + atan(a_{1}) + a_2 + xa_{1}y')
+    expect(renameIn('alpha + α + beta', 'α', 'α_1')).toBe('alpha_{1} + α_{1} + beta')
+    expect(renameIn('{x < 0 or x > r: r, o}', 'o', 'o_1')).toBe('{x < 0 or x > r: r, o_{1}}')
+    expect(renameIn('a_1 + a_{1} + a', 'a_1', 'a_11')).toBe('a_{11} + a_{11} + a')
+    expect(renameIn('Re(e) + exp e', 'e', 'e_1')).toBe('Re(e_{1}) + exp e_{1}')
+    expect(['a = 2', 'f(x) = x', 'f(x, y) := x', 'y = x', 'φ = 2', 'a + 1', 'a < 2', 'x^2 = a', 'pi = 3', 'alpha = 1'].map((text) => nameDefinedBy({ ...createRow([]), text }))).toEqual(['a', 'f', 'f', null, 'φ', null, null, null, null, 'α'])
+    expect(nameDefinedBy({ ...createRow([]), text: 'φ = 2', system: 'cylindrical' })).toBeNull()
   })
 })

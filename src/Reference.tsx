@@ -1,17 +1,18 @@
 import { React } from './runtime'
 import type { ReactElement } from 'react'
+import type { System } from './coordinates'
 import { ChevronDown, CollapseAll, ExpandAll, Search, X } from './icons'
 import { uiText } from './localization'
 import { MAIN_GRAPH, MODES, createRow, filled, graphOf, graphIdOf, type Mode } from './model'
-import { insertTemplate, takesTables } from './Sidebar'
+import { insertTemplate, takesSystems, takesTables } from './Sidebar'
 import { useGrapher } from './store'
 
 /** One feature: its syntax, a sentence (`ref.<id>`) and examples that insert themselves. */
 interface Entry { id: string; syntax: string; examples?: readonly string[] }
-/** A group (`ref.group.<id>`) and the views it belongs to: those come first on that view. */
-interface Group { id: string; views: readonly Mode[]; entries: readonly Entry[] }
+/** A group (`ref.group.<id>`), the views it belongs to (they come first there) and the coordinates its examples are written in. */
+interface Group { id: string; views: readonly Mode[]; system?: System; entries: readonly Entry[] }
 
-const PLANE: readonly Mode[] = ['cartesian', 'polar', 'parametric']
+const PLANE: readonly Mode[] = ['cartesian', 'polar']
 
 export const REFERENCE: readonly Group[] = [
   { id: 'basics', views: ['cartesian'], entries: [
@@ -60,13 +61,13 @@ export const REFERENCE: readonly Group[] = [
     { id: 'volume3', syntax: 'int(f, a, b, c, d, e, g)', examples: ['int(1, -4, 4, -sqrt(16 - x^2), sqrt(16 - x^2), 0, 8 - (x^2 + y^2) / 2)'] }
   ] },
   { id: 'polar', views: ['polar'], entries: [{ id: 'polar', syntax: 'r = f(θ)', examples: ['r = 2cos(3θ)'] }] },
-  { id: 'parametric', views: ['parametric'], entries: [{ id: 'curve', syntax: '(x(t), y(t))', examples: ['(cos t, sin(2t))'] }] },
-  { id: 'cylindrical', views: ['cylindrical'], entries: [
-    { id: 'cylindrical', syntax: 'r, φ, z', examples: ['z = r^2', 'r = 1 + cos(φ)'] },
+  { id: 'parametric', views: ['cartesian'], entries: [{ id: 'curve', syntax: '(x(t), y(t))', examples: ['(cos t, sin(2t))'] }] },
+  { id: 'cylindrical', views: ['space'], system: 'cylindrical', entries: [
+    { id: 'cylindrical', syntax: 'r, φ, z', examples: ['z = r^2', 'r = 1 + cos(φ)', '(2, t, t / 4)', 'r^2 + z^2 = 9'] },
     { id: 'volumeCylindrical', syntax: 'int(f, r₁, r₂, φ₁, φ₂, z₁, z₂)', examples: ['int(1, 0, 2, 0, 2π, r, 2)', 'int(4 - r^2, 0, 2, 0, 2π)'] }
   ] },
-  { id: 'spherical', views: ['spherical'], entries: [
-    { id: 'spherical', syntax: 'ρ, θ, φ', examples: ['ρ = 2', 'φ = π/4'] },
+  { id: 'spherical', views: ['space'], system: 'spherical', entries: [
+    { id: 'spherical', syntax: 'ρ, θ, φ', examples: ['ρ = 2', 'φ = π/4', '(3, t, π/4)', 'ρ cos(φ) = 1'] },
     { id: 'volumeSpherical', syntax: 'int(f, ρ₁, ρ₂, θ₁, θ₂, φ₁, φ₂)', examples: ['int(1, 0, 2, 0, 2π, 0, π)', 'int(1, 0, 2, 0, 2π, 0, π/4)'] }
   ] },
   { id: 'complex', views: ['complex'], entries: [
@@ -80,6 +81,9 @@ export const REFERENCE: readonly Group[] = [
   { id: 'sliders', views: MODES, entries: [{ id: 'play', syntax: '▶  →  ←  ↔  ½×  2×' }] },
   { id: 'export', views: MODES, entries: [{ id: 'export', syntax: 'PNG, SVG' }] }
 ]
+
+/** `z = r^2` is one example in cylindrical coordinates and another without. */
+const exampleKey = (example: string, system: System | undefined): string => (system ? `${system} ${example}` : example)
 
 /** Groups of the focused view first (they start open), the others after them, closed. */
 export function referenceOrder(mode: Mode): Group[] {
@@ -118,12 +122,12 @@ export const Reference = ({ tab }: { tab?: string }): ReactElement => {
   const [open, setOpen] = React.useState<ReadonlySet<string>>(() => new Set())
   const valid = React.useMemo(() => {
     const kept = rows.filter(filled)
-    const all = REFERENCE.flatMap((group) => group.entries.flatMap((entry) => entry.examples ?? []))
+    const all = REFERENCE.flatMap((group) => group.entries.flatMap((entry) => (entry.examples ?? []).map((example) => [example, group.system] as const)))
     const result = new Map<string, boolean>()
-    for (const example of all) {
+    for (const [example, system] of all) {
       if (example === 'table') { result.set(example, takesTables(mode)); continue }
-      const kind = engine?.analyze(mode, [...kept, { ...createRow(kept), text: example }]).at(-1)?.kind
-      result.set(example, kind !== undefined && kind !== 'error' && kind !== 'empty')
+      const kind = engine?.analyze(mode, [...kept, createRow(kept, example, { system })]).at(-1)?.kind
+      result.set(exampleKey(example, system), (!system || takesSystems(mode)) && kind !== undefined && kind !== 'error' && kind !== 'empty')
     }
     return result
   }, [engine, mode, rows])
@@ -207,10 +211,10 @@ export const Reference = ({ tab }: { tab?: string }): ReactElement => {
                         {entry.examples ? (
                           <span className="grapher-ref-examples">
                             {entry.examples.map((example) => {
-                              const usable = valid.get(example) === true
+                              const usable = valid.get(exampleKey(example, group.system)) === true
                               const label = uiText(usable ? 'ref.insert' : 'ref.elsewhere', { example })
                               return (
-                                <button key={example} type="button" className="grapher-ref-example" disabled={!usable} aria-label={label} title={label} onClick={() => insertTemplate(id || MAIN_GRAPH, mode, { text: example })}>
+                                <button key={example} type="button" className="grapher-ref-example" disabled={!usable} aria-label={label} title={label} onClick={() => insertTemplate(id || MAIN_GRAPH, mode, { text: example, system: group.system })}>
                                   {example}
                                 </button>
                               )

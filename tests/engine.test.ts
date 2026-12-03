@@ -12,6 +12,9 @@ beforeAll(async () => {
   engine = await loadPlotEngine(createMockValleyApi({ manifest: { id: 'grapher' }, wasm: { modules: [module] } }).api)
 })
 
+/** Rows of the 3D view, all in one system. */
+const inSystem = (system: Row['system'], ...entries: (string | Partial<Row>)[]): Row[] => sheet(...entries).map((row) => ({ ...row, system }))
+
 function sheet(...entries: (string | Partial<Row>)[]): Row[] {
   const rows: Row[] = []
   for (const entry of entries) rows.push({ ...createRow(rows), ...(typeof entry === 'string' ? { text: entry } : entry) })
@@ -66,8 +69,12 @@ describe('the plot kernel through api.wasm', () => {
     expect(polar[0]).toMatchObject({ kind: 'polar', from: 0 })
     expect(polar[0].to).toBeCloseTo(4 * Math.PI, 12)
     expect(polar[1].kind).toBe('polar')
-    expect(polar[2].error).toMatchObject({ key: 'error.unknown', missing: ['q'] })
-    const curves = engine.analyze('parametric', sheet('(cos t, sin t)', 'cos t'))
+    // A wrong bound keeps the row's kind, so its range fields stay, but nothing is drawn over it.
+    expect(polar[2]).toMatchObject({ kind: 'polar', faults: [{ field: 'to', key: 'error.unknown', param: 'q', missing: ['q'] }] })
+    expect(polar[0].faults).toBeUndefined()
+    expect(engine.sample('polar', sheet({ text: 'r = 2', to: 'q' }), 400, 300, { cx: 0, cy: 0, scale: 20 })).toEqual([])
+    expect(engine.analyze('polar', sheet({ text: 'r = 2', from: 'p', to: '2*' }))[0].faults?.map((fault) => [fault.field, fault.key])).toEqual([['from', 'error.unknown'], ['to', 'error.incomplete']])
+    const curves = engine.analyze('cartesian', sheet('(cos t, sin t)', 'cos t'))
     expect(curves[0]).toMatchObject({ kind: 'curve', from: 0 })
     expect(curves[1].error?.key).toBe('error.pair')
   })
@@ -124,7 +131,7 @@ describe('the plot kernel through api.wasm', () => {
 
   it('reads Greek letter names and loose pairs on every sheet', () => {
     expect(engine.analyze('polar', sheet('r = theta / 2', 'r = 1 + Cos(Theta'))).toMatchObject([{ kind: 'polar' }, { kind: 'polar' }])
-    expect(engine.analyze('parametric', sheet('(cos t, sin t'))[0].kind).toBe('curve')
+    expect(engine.analyze('cartesian', sheet('(cos t, sin t'))[0].kind).toBe('curve')
     expect(engine.analyze('cartesian', sheet('y = phi x'))[0].error).toMatchObject({ key: 'error.unknown', missing: ['φ'] })
   })
 
@@ -158,13 +165,13 @@ describe('the plot kernel through api.wasm', () => {
     const mobius = { text: '((1 + v/2 cos(u/2)) cos u, (1 + v/2 cos(u/2)) sin u, v/2 sin(u/2))', from2: '-1', to2: '1' }
     const rows = sheet(torus, mobius, { text: '(u cos v, u sin v, v)', from: '-2', to: '2' }, '(u cos v, u sin v, u)', '(cos t, sin t, t)', '(1, 2, 3)', '(u, 1, 2)', { text: torus, to2: 'q' })
     const analyses = engine.analyze('space', rows)
-    expect(analyses.map((row) => row.kind)).toEqual(['psurface', 'psurface', 'psurface', 'psurface', 'curve3', 'point3', 'error', 'error'])
+    expect(analyses.map((row) => row.kind)).toEqual(['psurface', 'psurface', 'psurface', 'psurface', 'curve3', 'point3', 'error', 'psurface'])
     expect(analyses[0]).toMatchObject({ over: ['u', 'v'], from: 0, from2: 0 })
     expect(analyses[0].to2).toBeCloseTo(2 * Math.PI, 12)
     expect(analyses[1]).toMatchObject({ from2: -1, to2: 1 })
     expect(analyses[2]).toMatchObject({ from: -2, to: 2 })
     expect(analyses[6].error).toMatchObject({ key: 'error.unknown', missing: ['u'] })
-    expect(analyses[7].error).toMatchObject({ key: 'error.unknown', missing: ['q'] })
+    expect(analyses[7].faults).toMatchObject([{ field: 'to2', key: 'error.unknown', missing: ['q'] }])
     // A sheet that defines u and v keeps the triple a point at their values.
     expect(engine.analyze('space', sheet('(u cos v, u sin v, v)', 'u = 2', 'v = 0'))[0]).toMatchObject({ kind: 'point3', x: 2, y: 0, z: 0 })
     const records = engine.space('space', rows, 600, 400, { yaw: -0.6, pitch: 0.45, range: 4 })
@@ -194,9 +201,9 @@ describe('the plot kernel through api.wasm', () => {
   })
 
   it('reads cylindrical rows with two ranges and draws them inside the cube', () => {
-    const rows = sheet('r = 2', 'z = r^2', { text: 'r = 1 + cos(phi)', from: '0', to: 'π', from2: '-1', to2: '2' }, 'z = φ / 2', 'rho = theta', '(1, 0, 2)', 'a = 3', 'x = 1', { text: 'r = 2', from2: 'q' })
-    const analyses = engine.analyze('cylindrical', rows)
-    expect(analyses.map((row) => row.kind)).toEqual(['coords', 'coords', 'coords', 'coords', 'coords', 'point3', 'param', 'error', 'error'])
+    const rows = inSystem('cylindrical', 'r = 2', 'z = r^2', { text: 'r = 1 + cos(phi)', from: '0', to: 'π', from2: '-1', to2: '2' }, 'z = φ / 2', 'rho = theta', '(1, 0, 2)', 'a = 3', 'x = 1', { text: 'r = 2', from2: 'q' })
+    const analyses = engine.analyze('space', rows)
+    expect(analyses.map((row) => row.kind)).toEqual(['coords', 'coords', 'coords', 'coords', 'coords', 'point3', 'param', 'implicit3', 'coords'])
     expect(analyses[0]).toMatchObject({ given: 'r', over: ['φ', 'z'], from: 0, from2: -Infinity, to2: Infinity })
     expect(analyses[0].to).toBeCloseTo(2 * Math.PI, 12)
     expect(analyses[1]).toMatchObject({ given: 'z', over: ['φ', 'r'], from2: 0, to2: Infinity })
@@ -204,8 +211,8 @@ describe('the plot kernel through api.wasm', () => {
     expect(analyses[2].to).toBeCloseTo(Math.PI, 12)
     expect(analyses[4]).toMatchObject({ given: 'r', over: ['φ', 'z'] })
     expect(analyses[5]).toMatchObject({ x: 1, y: 0, z: 2 })
-    expect(analyses[8].error).toMatchObject({ key: 'error.unknown', missing: ['q'] })
-    const records = engine.space('cylindrical', rows, 600, 400, { yaw: -0.6, pitch: 0.45, range: 5 })
+    expect(analyses[8].faults).toMatchObject([{ field: 'from2', key: 'error.unknown', missing: ['q'] }])
+    const records = engine.space('space', rows, 600, 400, { yaw: -0.6, pitch: 0.45, range: 5 })
     for (const row of [0, 1, 2, 3, 4]) expect(records.filter((record) => record.kind === SPACE.polygon && record.row === row).length).toBeGreaterThan(500)
     expect(records.filter((record) => record.kind === SPACE.point).map((record) => record.row)).toEqual([5])
     for (const record of records) for (let i = 0; i < record.points.length; i += 2) {
@@ -215,9 +222,9 @@ describe('the plot kernel through api.wasm', () => {
   })
 
   it('reads spherical rows in the mathematics convention and draws them inside the cube', () => {
-    const rows = sheet('ρ = 2', 'rho = 1 + cos(theta)', { text: 'φ = π/4', from2: '0', to2: '2' }, 'θ = π/3', 'r = 1', '(1, 0, 0)', 'z = 1', { text: 'ρ = 2', to2: '4' })
-    const analyses = engine.analyze('spherical', rows)
-    expect(analyses.map((row) => row.kind)).toEqual(['coords', 'coords', 'coords', 'coords', 'coords', 'point3', 'error', 'coords'])
+    const rows = inSystem('spherical', 'ρ = 2', 'rho = 1 + cos(theta)', { text: 'φ = π/4', from2: '0', to2: '2' }, 'θ = π/3', 'r = 1', '(1, 0, 0)', 'z = 1', { text: 'ρ = 2', to2: '4' })
+    const analyses = engine.analyze('space', rows)
+    expect(analyses.map((row) => row.kind)).toEqual(['coords', 'coords', 'coords', 'coords', 'coords', 'point3', 'implicit3', 'coords'])
     expect(analyses[0]).toMatchObject({ given: 'ρ', over: ['θ', 'φ'], from: 0, from2: 0 })
     expect(analyses[0].to2).toBeCloseTo(Math.PI, 12)
     expect(analyses[2]).toMatchObject({ given: 'φ', over: ['θ', 'ρ'], from2: 0, to2: 2 })
@@ -225,9 +232,22 @@ describe('the plot kernel through api.wasm', () => {
     expect(analyses[4].given).toBe('ρ')
     expect(analyses[5]).toMatchObject({ x: 0, y: 0, z: 1 })
     expect(analyses[7]).toMatchObject({ from2: 0, to2: 4 })
-    const records = engine.space('spherical', rows, 600, 400, { yaw: -0.6, pitch: 0.45, range: 3 })
+    const records = engine.space('space', rows, 600, 400, { yaw: -0.6, pitch: 0.45, range: 3 })
     for (const row of [0, 1, 2, 3, 4]) expect(records.filter((record) => record.kind === SPACE.polygon && record.row === row).length).toBeGreaterThan(500)
     expect(records.filter((record) => record.kind === SPACE.point).map((record) => record.row)).toEqual([5])
+  })
+
+  it('draws rows in different coordinates on one sheet, with shared sliders', () => {
+    const rows = [...sheet('z = a x / 4', 'a = 2'), ...inSystem('cylindrical', 'r = a', '(a, t, t / 4)', 'r^2 + z^2 = 9'), ...inSystem('spherical', 'ρ = a', 'φ = π/4', '(1, 0, 0)')]
+    expect(engine.analyze('space', rows).map((row) => row.kind)).toEqual(['surface', 'param', 'coords', 'curve3', 'implicit3', 'coords', 'coords', 'point3'])
+    const records = engine.space('space', rows, 600, 400, { yaw: -0.6, pitch: 0.45, range: 4 })
+    for (const row of [0, 2, 4, 5, 6]) expect(records.filter((record) => record.kind === SPACE.polygon && record.row === row).length, `row ${row}`).toBeGreaterThan(500)
+    expect(records.filter((record) => record.kind === SPACE.segment && record.row === 3).length).toBeGreaterThan(50)
+    // The same text is read in each row's own coordinates.
+    const [plain, cylindrical, spherical] = engine.analyze('space', [...sheet('r = 2'), ...inSystem('cylindrical', 'r = 2'), ...inSystem('spherical', 'r = 2')])
+    expect([plain.kind, cylindrical.given, spherical.given]).toEqual(['error', 'r', 'ρ'])
+    // Only the 3D view knows the systems.
+    expect(engine.analyze('cartesian', inSystem('spherical', 'y = φ x', 'φ = 2')).map((row) => row.kind)).toEqual(['function', 'param'])
   })
 
   it('reads complex numbers in every notation and draws relations as regions', () => {
@@ -272,24 +292,27 @@ describe('the plot kernel through api.wasm', () => {
     expect(records.filter((record) => record.kind === SPACE.arrow && record.row === 1).every((record) => record.value === 1 && record.points.length === 4)).toBe(true)
   })
 
-  it('lets the arrows of a flowing field drift with the time and leaves a still field alone', () => {
+  it('gives a flowing field the ways of its particles and leaves a still field alone', () => {
     const view = { cx: 0, cy: 0, scale: 20 }
-    const arrows = (flow: boolean, time: number): number[] => engine.sample('cartesian', sheet({ text: 'F(x, y) = (-y, x)', ...(flow ? { flow: true } : {}) }), 400, 300, view, time).filter((path) => path.kind === 'arrow').flatMap((path) => [...path.points])
-    expect(arrows(false, 0.4)).toEqual(arrows(false, 0))
-    const [early, late] = [arrows(true, 0.1), arrows(true, 0.35)]
-    expect(early.length).toBeGreaterThan(100 * 2 * STRIDE)
-    expect(late).not.toEqual(early)
-    // One cycle later every arrow is back where it was.
-    const again = arrows(true, 1.1)
-    expect(again).toHaveLength(early.length)
-    again.forEach((value, index) => expect(value).toBeCloseTo(early[index], 6))
+    const plane = (flow: boolean) => engine.sample('cartesian', sheet({ text: 'F(x, y) = (-y, x)', ...(flow ? { flow: true } : {}) }), 400, 300, view)
+    const of = (paths: ReturnType<typeof plane>, kind: string) => paths.filter((path) => path.kind === kind)
+    expect(of(plane(false), 'stream')).toEqual([])
+    expect(of(plane(true), 'arrow')).toEqual(of(plane(false), 'arrow'))
+    const streams = of(plane(true), 'stream')
+    expect(streams.length).toBeGreaterThan(200)
+    for (const { points } of streams) {
+      expect(points[2]).toBeGreaterThanOrEqual(0)
+      expect(points[2]).toBeLessThan(1)
+      const radius = (k: number): number => Math.hypot(points[k * STRIDE] - 200, points[k * STRIDE + 1] - 150)
+      expect(radius(points.length / STRIDE - 1)).toBeCloseTo(radius(0), 0)
+    }
     const camera = { yaw: -0.6, pitch: 0.45, range: 10 }
-    const space = (flow: boolean, time: number): number[] => engine.space('space', sheet({ text: '(-y, x, 1)', ...(flow ? { flow: true } : {}) }), 600, 400, camera, time).filter((record) => record.kind === SPACE.arrow).flatMap((record) => [...record.points])
-    expect(space(false, 0.4)).toEqual(space(false, 0))
-    expect(space(true, 0.35)).not.toEqual(space(true, 0.1))
-    expect(space(true, 0.1).length).toBeGreaterThan(200 * 4)
-    // A time set for one sheet does not leak into a still field sampled next.
-    expect(arrows(false, 0)).toEqual(arrows(false, 0.4))
+    const space = (flow: boolean) => engine.space('space', sheet({ text: '(-y, x, 1)', ...(flow ? { flow: true } : {}) }), 600, 400, camera).filter((record) => record.kind === SPACE.stream)
+    expect(space(false)).toEqual([])
+    expect(space(true).length).toBeGreaterThan(300)
+    expect(space(true).every((record) => record.points.length % 4 === 0 && record.value >= 0 && record.value < 1)).toBe(true)
+    // The ways do not depend on time, so a frame costs no evaluation.
+    expect(space(true)).toEqual(space(true))
   })
 
   it('draws double and triple integrals as solids with their values', () => {
@@ -309,20 +332,20 @@ describe('the plot kernel through api.wasm', () => {
       expect(records.filter((record) => record.kind === SPACE.polygon && record.row === row).length).toBeGreaterThanOrEqual(2 * 24 * 24)
       expect(records.filter((record) => record.kind === SPACE.segment && record.row === row).length).toBeGreaterThan(24)
     }
-    // The cylindrical and spherical sheets integrate over their own coordinates with the volume element.
-    const cylindrical = sheet('int(1, 0, 2, 0, 2π, 0, 3)', 'int(4 - r^2, 0, 2, 0, 2π)', 'int(1, 0, 2, 0, 2π, r, 2)')
-    const round = engine.analyze('cylindrical', cylindrical)
+    // Cylindrical and spherical rows integrate over their own coordinates with the volume element.
+    const cylindrical = inSystem('cylindrical', 'int(1, 0, 2, 0, 2π, 0, 3)', 'int(4 - r^2, 0, 2, 0, 2π)', 'int(1, 0, 2, 0, 2π, r, 2)')
+    const round = engine.analyze('space', cylindrical)
     expect(round.map((row) => row.kind)).toEqual(['volume', 'volume', 'volume'])
     expect(round[0].value).toBeCloseTo(12 * Math.PI, 8)
     expect(round[1].value).toBeCloseTo(8 * Math.PI, 8)
     expect(round[2].value).toBeCloseTo(8 * Math.PI / 3, 8)
-    expect(engine.space('cylindrical', cylindrical, 600, 400, { yaw: -0.6, pitch: 0.45, range: 4 }).filter((record) => record.kind === SPACE.polygon && record.row === 0).length).toBeGreaterThan(2000)
-    const spherical = sheet('int(1, 0, 2, 0, 2π, 0, π)', 'int(1, 0, 2, 0, 2π)')
-    const ball = engine.analyze('spherical', spherical)
+    expect(engine.space('space', cylindrical, 600, 400, { yaw: -0.6, pitch: 0.45, range: 4 }).filter((record) => record.kind === SPACE.polygon && record.row === 0).length).toBeGreaterThan(2000)
+    const spherical = inSystem('spherical', 'int(1, 0, 2, 0, 2π, 0, π)', 'int(1, 0, 2, 0, 2π)')
+    const ball = engine.analyze('space', spherical)
     expect(ball[0]).toMatchObject({ kind: 'volume', triple: true })
     expect(ball[0].value).toBeCloseTo(32 * Math.PI / 3, 8)
     expect(ball[1].error?.key).toBe('error.unsupported')
-    expect(engine.space('spherical', spherical, 600, 400, { yaw: -0.6, pitch: 0.45, range: 4 }).filter((record) => record.kind === SPACE.polygon && record.row === 0).length).toBeGreaterThan(1000)
+    expect(engine.space('space', spherical, 600, 400, { yaw: -0.6, pitch: 0.45, range: 4 }).filter((record) => record.kind === SPACE.polygon && record.row === 0).length).toBeGreaterThan(1000)
     // On a flat sheet the same rows are plain values.
     const flat = engine.analyze('cartesian', sheet('int(x y, 0, 1, 0, 2)', '2 int(1, 0, 1, 0, 1, 0, 1)'))
     expect(flat.map((row) => row.kind)).toEqual(['value', 'value'])
@@ -333,9 +356,9 @@ describe('the plot kernel through api.wasm', () => {
   it('draws the level curves of f(x, y) with their levels and on the floor under a surface', () => {
     const rows = sheet('f(x, y) = x^2 + y^2', { text: 'g(x, y) = x', step: '2.5' }, { text: 'h(x, y) = y', step: '-1' }, { text: 'k(x, y) = x y', levels: 4 })
     const analyses = engine.analyze('cartesian', rows)
-    expect(analyses.map((row) => row.kind)).toEqual(['contour', 'contour', 'error', 'contour'])
+    expect(analyses.map((row) => row.kind)).toEqual(['contour', 'contour', 'contour', 'contour'])
     expect(analyses[0].name).toBe('f')
-    expect(analyses[2].error?.key).toBe('error.step')
+    expect(analyses[2].faults).toMatchObject([{ field: 'step', key: 'error.step' }])
     const paths = engine.sample('cartesian', rows, 400, 300, { cx: 0, cy: 0, scale: 20 })
     const circles = paths.filter((path) => path.row === 0)
     expect(circles.length).toBeGreaterThan(3)
@@ -467,7 +490,7 @@ describe('the plot kernel through api.wasm', () => {
     const table = { head: ['x', 'y'] as [string, string], cells: [['0', '1'], ['1,5', 'a'], ['', ''], ['3', 'q'], ['4', '6']] as [string, string][] }
     const rows = sheet('a = 2', { table, connect: true }, '[(1, 2), (3, 4)]', { table: { head: ['x', 'y'], cells: [] } })
     const encoded = encodeRows(rows).split('\u001e')[1].split('\u001f')
-    expect(encoded.slice(10)).toEqual(['1', '0\u001d1\u001d1.5\u001da\u001d\u001d\u001d3\u001dq\u001d4\u001d6', '1', '0'])
+    expect(encoded.slice(10, 14)).toEqual(['1', '0\u001d1\u001d1.5\u001da\u001d\u001d\u001d3\u001dq\u001d4\u001d6', '1', '0'])
     const analyses = engine.analyze('cartesian', rows)
     expect(analyses[1]).toMatchObject({ kind: 'table', count: 3, bad: [7], missing: ['q'] })
     expect(analyses[2]).toMatchObject({ kind: 'table', count: 2, bad: [], missing: [] })

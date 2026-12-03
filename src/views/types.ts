@@ -1,4 +1,5 @@
 import type { ReactElement } from 'react'
+import type { System } from '../coordinates'
 import type { AxisUnits, GridPainter } from '../draw'
 
 export type { AxisUnits }
@@ -6,9 +7,9 @@ export type { AxisUnits }
 /**
  * Every view of Grapher, one folder each under `src/views/<id>/`. A new view adds its id here, its folder with a
  * `ViewDefinition`, an entry in `src/views/index.ts`, a kernel mode in `src/wasm/src/sheet.rs` and its locale keys
- * (`mode.<id>`, `mode.<id>.hint`, `hint.<id>`).
+ * (`mode.<id>`, `mode.<id>.hint`). Coordinates of the 3D view are a matter of each row (`src/coordinates.ts`).
  */
-export type Mode = 'cartesian' | 'polar' | 'parametric' | 'space' | 'cylindrical' | 'spherical' | 'complex' | 'complexSpace'
+export type Mode = 'cartesian' | 'polar' | 'space' | 'complex' | 'complexSpace'
 
 /** An example row of a fresh sheet: its text, or its text with a parameter range (and a second one for a surface), or its
  * text with options such as level curves on the floor. */
@@ -30,6 +31,10 @@ export interface Insert {
   select?: string
   /** A row the template refers to, added above it when the sheet has no row starting with its text up to `=`. */
   needs?: string
+  /** The coordinates the template is written in; it sets them on the row it starts. */
+  system?: System
+  /** The template in a row written in other coordinates. */
+  forms?: Readonly<Partial<Record<System, { text: string; select?: string }>>>
 }
 
 interface CommonView {
@@ -64,8 +69,8 @@ export interface SpaceView extends CommonView {
   axisNames: readonly [string, string, string]
   /** Half the edge of the cube a fresh or reset view shows; 10 when not given. */
   homeRange?: number
-  /** Surfaces in curvilinear coordinates: the placeholders of each coordinate's empty range fields. */
-  ranges?: Readonly<Record<string, readonly [from: string, to: string]>>
+  /** Rows may be written in cylindrical or spherical coordinates. */
+  systems?: boolean
 }
 
 export type ViewDefinition = PlaneView | SpaceView

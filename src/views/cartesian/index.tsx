@@ -3,7 +3,7 @@ import type { ReactElement } from 'react'
 import { planeGrid } from '../../draw'
 import { Svg, type IconProps } from '../../icons'
 import type { PlaneView } from '../types'
-import { derivative, field, integral, levels, piecewise, prod, sum, table, tangent } from '../inserts'
+import { curve, derivative, field, integral, levels, piecewise, prod, sum, table, tangent } from '../inserts'
 
 /** Axes with a parabola. */
 const Icon = (p: IconProps): ReactElement => (
@@ -11,8 +11,8 @@ const Icon = (p: IconProps): ReactElement => (
 )
 
 /**
- * y = f(x), x = g(y), derivatives, integrals and tangents, equations and inequalities in x and y, points, vector fields and
- * level curves; the x-axis in decimals or multiples of π. The empty row suggests an integral (a shaded area with its value),
+ * y = f(x), x = g(y), derivatives, integrals and tangents, parametric curves, equations and inequalities in x and y, points,
+ * vector fields and level curves; the x-axis in decimals or multiples of π. The empty row suggests an integral (a shaded area with its value),
  * the fresh sheet keeps its two lines and sliders.
  */
 export const cartesian: PlaneView = {
@@ -22,7 +22,7 @@ export const cartesian: PlaneView = {
   icon: Icon,
   placeholder: 'int(sin(x), 0, π)',
   examples: ['y = x^2 - 2', 'y = a x + b', 'a = 1', 'b = 0'],
-  inserts: [sum('sum(n, 1, 5, x^n / n)', 'x^n / n'), prod('prod(n, 1, 3, x - n)', 'x - n'), integral, derivative, tangent, piecewise('{x < 0: -x, x^2}', 'x < 0'), field, levels, table],
+  inserts: [sum('sum(n, 1, 5, x^n / n)', 'x^n / n'), prod('prod(n, 1, 3, x - n)', 'x - n'), integral, derivative, tangent, curve, piecewise('{x < 0: -x, x^2}', 'x < 0'), field, levels, table],
   homeSpan: 20,
   grid: planeGrid(),
   units: 'decimal',

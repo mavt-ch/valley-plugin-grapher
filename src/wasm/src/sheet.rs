@@ -29,10 +29,8 @@ const SLOTS: usize = 8;
 const RESERVED: [&str; 6] = ["x", "y", "z", "t", "θ", "r"];
 /// On the complex sheet `r`, `t` and θ are ordinary names (as in `r e^(iθ)`) and `i` is the imaginary unit.
 const RESERVED_COMPLEX: [&str; 4] = ["x", "y", "z", "i"];
-/// The cylindrical sheet reads (r, φ, z); θ and ρ are read as φ and r before analysis.
-const RESERVED_CYLINDRICAL: [&str; 5] = ["x", "y", "z", "r", "φ"];
-/// The spherical sheet reads (ρ, θ, φ); r is read as ρ before analysis.
-const RESERVED_SPHERICAL: [&str; 6] = ["x", "y", "z", "ρ", "θ", "φ"];
+/// The 3D sheet also reserves the coordinates of its curvilinear rows, under the names `System::keys` gives them.
+const RESERVED_SPACE: [&str; 11] = ["x", "y", "z", "t", "θ", "r", "r\u{e000}", "φ\u{e000}", "ρ\u{e001}", "θ\u{e001}", "φ\u{e001}"];
 /// The parameters of a surface `(x(u, v), y(u, v), z(u, v))` on the 3D sheet. They are not reserved: elsewhere, and
 /// wherever the sheet defines one of them, they stay ordinary names (sliders).
 pub const SURFACE_PARAMETERS: [&str; 2] = ["u", "v"];
@@ -49,13 +47,10 @@ pub enum Mode {
     Cartesian,
     Trig,
     Polar,
-    Parametric,
     Space,
     Complex,
     /// The complex plane as the floor of a 3D sheet: `w = f(z)` rises to |f(z)|, coloured by arg f(z).
     ComplexSpace,
-    Cylindrical,
-    Spherical,
 }
 
 impl Mode {
@@ -63,12 +58,9 @@ impl Mode {
         match index {
             1 => Self::Trig,
             2 => Self::Polar,
-            3 => Self::Parametric,
             4 => Self::Space,
             5 => Self::Complex,
             6 => Self::ComplexSpace,
-            7 => Self::Cylindrical,
-            8 => Self::Spherical,
             _ => Self::Cartesian,
         }
     }
@@ -76,22 +68,13 @@ impl Mode {
     fn reserved(self) -> &'static [&'static str] {
         match self {
             Self::Complex | Self::ComplexSpace => &RESERVED_COMPLEX,
-            Self::Cylindrical => &RESERVED_CYLINDRICAL,
-            Self::Spherical => &RESERVED_SPHERICAL,
+            Self::Space => &RESERVED_SPACE,
             _ => &RESERVED,
-        }
-    }
-
-    fn system(self) -> Option<System> {
-        match self {
-            Self::Cylindrical => Some(System::Cylindrical),
-            Self::Spherical => Some(System::Spherical),
-            _ => None,
         }
     }
 }
 
-/// Curvilinear coordinates of a 3D sheet, in the mathematics convention: cylindrical (r, φ, z) with the azimuth φ
+/// Curvilinear coordinates of a row on the 3D sheet, in the mathematics convention: cylindrical (r, φ, z) with the azimuth φ
 /// measured in the xy-plane from +x, spherical (ρ, θ, φ) with the azimuth θ from +x and the polar angle φ from +z.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum System {
@@ -105,6 +88,38 @@ impl System {
         match self {
             Self::Cylindrical => ["r", "φ", "z"],
             Self::Spherical => ["ρ", "θ", "φ"],
+        }
+    }
+
+    /// The names its coordinates carry inside the analysis. A mark no one can type sets them apart from the same letters on
+    /// other rows, where φ and ρ are free names and φ is another angle in the other system.
+    fn keys(self) -> [&'static str; 3] {
+        match self {
+            Self::Cylindrical => ["r\u{e000}", "φ\u{e000}", "z"],
+            Self::Spherical => ["ρ\u{e001}", "θ\u{e001}", "φ\u{e001}"],
+        }
+    }
+
+    /// The letters a row of the system may write for its coordinates: θ and ρ read as φ and r on a cylindrical row, and r as
+    /// ρ on a spherical one.
+    fn spellings(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Cylindrical => &[("r", "r\u{e000}"), ("ρ", "r\u{e000}"), ("φ", "φ\u{e000}"), ("θ", "φ\u{e000}")],
+            Self::Spherical => &[("ρ", "ρ\u{e001}"), ("r", "ρ\u{e001}"), ("θ", "θ\u{e001}"), ("φ", "φ\u{e001}")],
+        }
+    }
+
+    /// Each coordinate of a point (x, y, z), for an equation that gives no coordinate by itself.
+    fn of_cartesian(self) -> [Node; 3] {
+        let var = |name: &str| Node::Var(name.to_string());
+        let square = |name: &str| Node::Bin(BinOp::Pow, Box::new(var(name)), Box::new(Node::Num(2.0)));
+        let plus = |left: Node, right: Node| Node::Bin(BinOp::Add, Box::new(left), Box::new(right));
+        let call = |builtin: Builtin, args: Vec<Node>| Node::Call(Callee::Builtin(builtin), args);
+        let ground = || call(Builtin::Sqrt, vec![plus(square("x"), square("y"))]);
+        let azimuth = call(Builtin::Mod, vec![call(Builtin::Atan, vec![var("y"), var("x")]), Node::Num(TAU)]);
+        match self {
+            Self::Cylindrical => [ground(), azimuth, var("z")],
+            Self::Spherical => [call(Builtin::Sqrt, vec![plus(plus(square("x"), square("y")), square("z"))]), azimuth, call(Builtin::Atan, vec![ground(), var("z")])],
         }
     }
 
@@ -193,6 +208,8 @@ pub struct RowInput {
     /// The second parameter range of a surface over two coordinates; empty means that coordinate's default.
     pub from2: String,
     pub to2: String,
+    /// The coordinates a row of the 3D sheet is written in; x, y and z when absent.
+    pub system: Option<System>,
     /// Level curves: the most levels to draw (empty means 10) and the step between them (empty means automatic).
     pub levels: String,
     pub step: String,
@@ -204,7 +221,7 @@ pub struct RowInput {
     pub table: Option<Vec<[String; 2]>>,
     /// Join a table's or a list's points with a line in the order given.
     pub connect: bool,
-    /// Vector fields: let the arrows drift along the field with the sheet's time (see `Sheet::time`).
+    /// Vector fields: trace the ways of particles that flow along the field (see `sample::STREAM`).
     pub flow: bool,
 }
 
@@ -240,13 +257,15 @@ pub enum Plot {
     Surface { expr: Expr, axis: Axis3, floor: Option<Levels> },
     /// The level curves of a function `f(x, y) = …` defined on the Cartesian sheet.
     Contour { field: Field, levels: Levels, name: String },
-    Curve3 { x: Expr, y: Expr, z: Expr, from: f64, to: f64 },
+    /// `(x(t), y(t), z(t))`, or the three coordinates of the row's system.
+    Curve3 { x: Expr, y: Expr, z: Expr, from: f64, to: f64, system: Option<System> },
     /// A vector field `F(x, y) = (P, Q)` or a bare pair in x and y on the Cartesian sheet, drawn as arrows.
     Field { x: Expr, y: Expr },
     /// A vector field `F(x, y, z) = (P, Q, R)` or a bare triple in x, y and z on the 3D sheet.
     Field3 { x: Expr, y: Expr, z: Expr },
-    /// `(x(u, v), y(u, v), z(u, v))`: `u` and `v` are the parameter ranges, `slots` the env slots of u and v.
-    ParamSurface { x: Expr, y: Expr, z: Expr, u: (f64, f64), v: (f64, f64), slots: [usize; 2] },
+    /// `(x(u, v), y(u, v), z(u, v))`, or the three coordinates of the row's system: `u` and `v` are the parameter ranges,
+    /// `slots` the env slots of u and v.
+    ParamSurface { x: Expr, y: Expr, z: Expr, u: (f64, f64), v: (f64, f64), slots: [usize; 2], system: Option<System> },
     /// `F(x, y, z) = 0` on the 3D sheet, any equation in x, y and z that is not an explicit surface: `left - right`.
     Implicit3(Expr),
     Point3 { x: f64, y: f64, z: f64 },
@@ -258,7 +277,7 @@ pub enum Plot {
     CoordSurface { expr: Expr, system: System, given: usize, u: Span, v: Span },
     /// `int(g, a, b)` on the Cartesian sheet: the area between g(x) and the x-axis from a to b, and its signed value.
     Integral { body: Expr, from: f64, to: f64, value: f64 },
-    /// A double or triple integral on a 3D sheet, drawn as a solid. Its variables are the sheet's coordinates in order
+    /// A double or triple integral on a 3D sheet, drawn as a solid. Its variables are the row's coordinates in order
     /// (`slots`; x, y, z without a `system`): the first runs over `u`, the second between the two `v` bounds (which may
     /// read the first) and the third between the two `w` bounds (which may read both). `int(g, a, b, c, d)` is the solid
     /// between the plane z = 0 and z = g, whose signed volume is the value; `int(g, a, b, c, d, e, f)` is the region the
@@ -335,11 +354,25 @@ pub enum Outcome {
     Plotted(Plot),
 }
 
+/// The fields under a row, as the protocol names them.
+pub const RANGE: [&str; 2] = ["from", "to"];
+pub const RANGE2: [&str; 2] = ["from2", "to2"];
+pub const STEP: &str = "step";
+
+/// What is wrong with one of a row's own fields. The row keeps its kind, so its fields stay open to be corrected.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fault {
+    pub field: &'static str,
+    pub error: MathError,
+}
+
 #[derive(Clone, Debug)]
 pub struct Row {
     pub outcome: Outcome,
+    /// Not drawn: hidden by the user, or over a range that has a fault.
     pub hidden: bool,
-    /// A vector field whose arrows drift along it.
+    pub faults: Vec<Fault>,
+    /// A vector field with particles that flow along it.
     pub flow: bool,
 }
 
@@ -360,8 +393,8 @@ pub struct Sheet {
     pub rows: Vec<Row>,
     /// Implicit 3D surfaces already extracted, per row, for the cube they were extracted in (see `space`).
     pub meshes: HashMap<usize, Mesh>,
-    /// The time of flowing vector fields, in cycles: an arrow drifts from its lattice point for one cycle, then starts again.
-    pub time: f64,
+    /// The particles' ways of flowing 3D fields, per row, for the cube they were traced in (see `space`).
+    pub streams: HashMap<usize, Streams>,
 }
 
 /// One polygon in world coordinates with its normal.
@@ -373,6 +406,16 @@ pub type Face = (Vec<[f64; 3]>, Option<[f64; 3]>);
 pub struct Mesh {
     pub range: f64,
     pub polygons: Vec<Face>,
+}
+
+/// A particle's own start in the cycle, and its points with the magnitude relative to the field's reference.
+pub type Way = (f64, Vec<([f64; 3], f64)>);
+
+/// The ways of a flowing 3D field's particles in the cube [-range, range]³; orbiting reuses them.
+#[derive(Clone, Debug, Default)]
+pub struct Streams {
+    pub range: f64,
+    pub ways: Vec<Way>,
 }
 
 const PLANE: [&str; 2] = ["x", "y"];
@@ -488,6 +531,17 @@ fn short(value: f64) -> String {
     text.replace('-', "−")
 }
 
+/// A number as one writes it: digits, π, τ or e, and their signs, products and fractions (`-2π`, `1/2`).
+fn literal(node: &Node) -> bool {
+    match node {
+        Node::Num(_) => true,
+        Node::Var(name) => constant(name).is_some_and(f64::is_finite),
+        Node::Neg(inner) => literal(inner),
+        Node::Bin(BinOp::Mul | BinOp::Div, left, right) => literal(left) && literal(right),
+        _ => false,
+    }
+}
+
 /// Every name a node reads, reserved or not, constants left out.
 fn names(node: &Node) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
@@ -533,6 +587,35 @@ fn rename(node: &mut Node, from: &str, to: &str) {
     }
 }
 
+/// Replaces every reading of a variable by an expression.
+fn substitute(node: &mut Node, name: &str, value: &Node) {
+    match node {
+        Node::Num(_) => {}
+        Node::Var(found) => {
+            if found == name {
+                *node = value.clone();
+            }
+        }
+        Node::Neg(arg) | Node::Fact(arg) => substitute(arg, name, value),
+        Node::Bin(_, left, right) => {
+            substitute(left, name, value);
+            substitute(right, name, value);
+        }
+        Node::Call(_, args) | Node::Tuple(args) => args.iter_mut().for_each(|arg| substitute(arg, name, value)),
+        Node::Piecewise(branches) => {
+            for (condition, branch) in branches {
+                condition.iter_mut().flat_map(Cond::nodes_mut).for_each(|node| substitute(node, name, value));
+                substitute(branch, name, value);
+            }
+        }
+    }
+}
+
+/// A name as it is written: without the mark of a curvilinear row's coordinate.
+pub fn shown(name: &str) -> String {
+    name.chars().filter(|c| !('\u{e000}'..='\u{e001}').contains(c)).collect()
+}
+
 const TO_REAL: [Builtin; 4] = [Builtin::Real, Builtin::Imag, Builtin::Abs, Builtin::Arg];
 
 /// Real wherever it is defined: built from numbers, `x`, `y`, parameters and `Re`, `Im`, `abs` or `arg` of anything.
@@ -565,6 +648,12 @@ fn complex_part(node: &Node) -> Option<&Node> {
 const MAX_PARAMS: usize = 3;
 
 /// The name a row of the shape `f(v) = …`, `f(x, y) = …` or `F(x, y, z) = …` defines: one to three distinct names.
+/// The functions a row may call: on a curvilinear row its coordinates' letters are coordinates, whatever another row defines.
+fn callable(functions: &HashSet<String>, system: Option<System>) -> HashSet<String> {
+    let spellings = system.map_or(&[][..], System::spellings);
+    functions.iter().filter(|name| !spellings.iter().any(|(letter, _)| letter == name)).cloned().collect()
+}
+
 fn defined_function(tokens: &[Tok]) -> Option<String> {
     let [Tok::Ident(name), Tok::Op('('), rest @ ..] = tokens else { return None };
     if is_reserved(name) || constant(name).is_some() || crate::builtins::Builtin::lookup(name).is_some()
@@ -627,6 +716,10 @@ struct Analysis<'a> {
     cfunctions: Vec<CUserFn>,
     state: HashMap<String, Resolution>,
     errors: HashMap<String, MathError>,
+    /// The functions the sheet defines, which the fields of a row and the cells of a table may call.
+    user_functions: &'a HashSet<String>,
+    /// What is wrong with the fields of the row being read.
+    faults: Vec<Fault>,
 }
 
 impl Analysis<'_> {
@@ -804,46 +897,55 @@ impl Analysis<'_> {
 
     /// The level curves a row asks for: its count (empty or unreadable means the default, clamped to 1 … 50) and its
     /// step, a positive constant expression, or automatic when empty.
-    fn levels(&mut self, input: &RowInput) -> Result<Levels, MathError> {
+    fn levels(&mut self, input: &RowInput) -> Levels {
         let count = input.levels.trim().parse::<f64>().ok().filter(|count| count.is_finite()).map_or(DEFAULT_LEVELS, |count| (count.round() as usize).clamp(1, MAX_LEVELS));
-        if input.step.trim().is_empty() {
-            return Ok(Levels { count, step: None });
-        }
-        let statement = tokenize(&input.step).and_then(|tokens| parse(&tokens, &HashSet::new()))?;
-        if statement.left.is_some() {
-            return Err(MathError::new("error.unexpected", "="));
-        }
-        let step = self.constant(&statement.right)?;
-        if !(step.is_finite() && step > 0.0) {
-            return Err(MathError::new("error.step", ""));
-        }
-        Ok(Levels { count, step: Some(step) })
-    }
-
-    fn range(&mut self, input: &RowInput) -> Result<(f64, f64), MathError> {
-        self.bounds(&input.from, &input.to, (0.0, TAU), true)
-    }
-
-    /// A range typed into two fields, each falling back to its default when empty; only `finite` ranges refuse ±∞.
-    fn bounds(&mut self, from: &str, to: &str, fallback: (f64, f64), finite: bool) -> Result<(f64, f64), MathError> {
-        let bound = |analysis: &mut Self, text: &str, fallback: f64| -> Result<f64, MathError> {
-            if text.trim().is_empty() {
-                return Ok(fallback);
-            }
-            analysis.cell(text)
+        let step = match input.step.trim() {
+            "" => None,
+            text => match self.cell(text) {
+                Ok(step) if step.is_finite() && step > 0.0 => Some(step),
+                Ok(_) => self.fault(STEP, MathError::new("error.step", "")),
+                Err(error) => self.fault(STEP, error),
+            },
         };
-        let from = bound(self, from, fallback.0)?;
-        let to = bound(self, to, fallback.1)?;
-        let valid = |value: f64| if finite { value.is_finite() } else { !value.is_nan() };
-        if !valid(from) || !valid(to) || from == to {
-            return Err(MathError::new("error.range", ""));
+        Levels { count, step }
+    }
+
+    /// Notes what is wrong with a field of the row being read, which then counts as empty.
+    fn fault<T>(&mut self, field: &'static str, error: MathError) -> Option<T> {
+        self.faults.push(Fault { field, error });
+        None
+    }
+
+    fn range(&mut self, input: &RowInput) -> (f64, f64) {
+        self.bounds(RANGE, [&input.from, &input.to], (0.0, TAU), true)
+    }
+
+    /// A range typed into two fields, each falling back to its default when empty or wrong; only `finite` ranges refuse ±∞.
+    fn bounds(&mut self, fields: [&'static str; 2], texts: [&str; 2], fallback: (f64, f64), finite: bool) -> (f64, f64) {
+        let faults = self.faults.len();
+        let bound = |analysis: &mut Self, side: usize, fallback: f64| -> f64 {
+            if texts[side].trim().is_empty() {
+                return fallback;
+            }
+            match analysis.cell(texts[side]) {
+                Ok(value) if if finite { value.is_finite() } else { !value.is_nan() } => value,
+                Ok(_) => analysis.fault(fields[side], MathError::new("error.range", "")).unwrap_or(fallback),
+                Err(error) => analysis.fault(fields[side], error).unwrap_or(fallback),
+            }
+        };
+        let from = bound(self, 0, fallback.0);
+        let to = bound(self, 1, fallback.1);
+        if from == to && self.faults.len() == faults {
+            // Two equal bounds are the fault of the end, unless only the start was typed.
+            let side = usize::from(!texts[1].trim().is_empty());
+            return self.fault(fields[side], MathError::new("error.range", "")).unwrap_or(fallback);
         }
-        Ok((from, to))
+        (from, to)
     }
 
     /// A constant expression typed into a field of its own (a range bound, a table cell), with the sheet's parameters.
     fn cell(&mut self, text: &str) -> Result<f64, MathError> {
-        let statement = tokenize(text).and_then(|tokens| parse(&tokens, &HashSet::new()))?;
+        let statement = tokenize(text).and_then(|tokens| parse(&tokens, self.user_functions))?;
         if statement.left.is_some() {
             return Err(MathError::new("error.unexpected", "="));
         }
@@ -852,7 +954,7 @@ impl Analysis<'_> {
 
     /// A table of points on a plane sheet: every cell is evaluated on its own, so one bad cell costs only its point.
     fn table(&mut self, mode: Mode, cells: &[[String; 2]], connect: bool) -> Outcome {
-        if !matches!(mode, Mode::Cartesian | Mode::Trig | Mode::Polar | Mode::Parametric) {
+        if !matches!(mode, Mode::Cartesian | Mode::Trig | Mode::Polar) {
             return Outcome::Error(MathError::new("error.table", ""));
         }
         let mut points = Vec::with_capacity(cells.len().min(MAX_TABLE_ROWS));
@@ -896,6 +998,9 @@ impl Analysis<'_> {
         }
         // `F(x, y) = (P, Q)` names its field; only the components have to resolve.
         if let Some(params) = field_params(&statement) {
+            if input.system.is_some() {
+                return Err(MathError::new("error.field", ""));
+            }
             return self.plot_field(mode, &statement.right, &params);
         }
         // `int(f, …)` or `tangent(f, …)` with an f that is neither a function nor a parameter.
@@ -917,11 +1022,11 @@ impl Analysis<'_> {
         if let (None, Node::Call(callee @ (Callee::Integral | Callee::Tangent), args)) = (&statement.left, &statement.right) {
             match (callee, mode) {
                 (Callee::Integral, Mode::Cartesian | Mode::Trig) if args.len() == 3 => return self.integral(args),
-                (Callee::Integral, Mode::Space | Mode::Cylindrical | Mode::Spherical) if args.len() > 3 => return self.volume(args, mode.system()),
+                (Callee::Integral, Mode::Space) if args.len() > 3 => return self.volume(args, input.system),
                 // Elsewhere a double or triple integral is its value, like any expression without variables.
                 (Callee::Integral, _) if args.len() > 3 => {}
                 (_, Mode::Cartesian | Mode::Trig) => return self.tangent(args),
-                (Callee::Tangent, Mode::Space) => return self.tangent_plane(args, input),
+                (Callee::Tangent, Mode::Space) if input.system.is_none() => return self.tangent_plane(args, input),
                 (Callee::Tangent, _) => return Err(MathError::new("error.unsupported", "")),
                 _ => {}
             }
@@ -930,10 +1035,10 @@ impl Analysis<'_> {
             return self.plot_complex(&statement);
         }
         if mode == Mode::Space {
-            return self.plot_space(&statement, input);
-        }
-        if let Some(system) = mode.system() {
-            return self.plot_coords(&statement, input, system);
+            return match input.system {
+                Some(system) => self.plot_coords(&statement, input, system),
+                None => self.plot_space(&statement, input),
+            };
         }
         if let (Some(left), right) = (&statement.left, &statement.right)
             && statement.relation != Relation::Eq
@@ -961,7 +1066,7 @@ impl Analysis<'_> {
             }
             (None, Node::Tuple(items)) => match items.as_slice() {
                 [x, y] if only(x, &["t"]) && only(y, &["t"]) && (uses(x, "t") || uses(y, "t")) => {
-                    let (from, to) = self.range(input)?;
+                    let (from, to) = self.range(input);
                     Plot::Curve { x: function(self, x, "t")?, y: function(self, y, "t")?, from, to }
                 }
                 [x, y] if variables(x).is_empty() && variables(y).is_empty() => {
@@ -980,9 +1085,9 @@ impl Analysis<'_> {
                 if only(expr, &["x"]) {
                     Plot::FunctionX(function(self, expr, "x")?)
                 } else if only(expr, &["θ"]) {
-                    let (from, to) = self.range(input)?;
+                    let (from, to) = self.range(input);
                     Plot::Polar { r: function(self, expr, "θ")?, from, to }
-                } else if mode == Mode::Parametric && only(expr, &["t"]) {
+                } else if matches!(mode, Mode::Cartesian | Mode::Trig) && only(expr, &["t"]) {
                     return Err(MathError::new("error.pair", ""));
                 } else {
                     return Err(MathError::new("error.unsupported", ""));
@@ -1004,7 +1109,7 @@ impl Analysis<'_> {
                     Plot::FunctionY(function(self, left, "y")?)
                 } else if (is_var(left, "r") && only(right, &["θ"])) || (is_var(right, "r") && only(left, &["θ"])) {
                     let expr = if is_var(left, "r") { right } else { left };
-                    let (from, to) = self.range(input)?;
+                    let (from, to) = self.range(input);
                     Plot::Polar { r: function(self, expr, "θ")?, from, to }
                 } else if only(left, &["x", "y"]) && only(right, &["x", "y"]) && !(variables(left).is_empty() && variables(right).is_empty()) {
                     let difference = Node::Bin(BinOp::Sub, Box::new(left.clone()), Box::new(right.clone()));
@@ -1036,7 +1141,7 @@ impl Analysis<'_> {
     fn volume(&mut self, args: &[Node], system: Option<System>) -> Result<Outcome, MathError> {
         let [body, from, to, bounds @ ..] = args else { return Err(MathError::new("error.arity", "int")) };
         let triple = bounds.len() == 4;
-        let (names, slots) = system.map_or((INTEGRAL_AXES, [X, Y, Z]), |system| (system.names(), system.slots()));
+        let (names, slots) = system.map_or((INTEGRAL_AXES, [X, Y, Z]), |system| (system.keys(), system.slots()));
         // A double integral needs a height over its two variables: z over (x, y) or over (r, φ). A function named
         // without arguments is called with x, y and z, which the other sheets do not have.
         if system.is_some() && (matches!(body, Node::Call(Callee::User(_) | Callee::Derivative(..), arguments) if arguments.is_empty()) || (system == Some(System::Spherical) && !triple)) {
@@ -1192,16 +1297,18 @@ impl Analysis<'_> {
         if statement.relation != Relation::Eq {
             return Err(MathError::new("error.unsupported", ""));
         }
-        let names = system.names();
+        let names = system.keys();
         let free_names = |given: usize| system.free(given).map(|coord| names[coord]);
         let (given, body) = match (&statement.left, &statement.right) {
             (None, Node::Tuple(items)) => {
                 return match items.as_slice() {
+                    _ if self.sweeps(statement) => self.param_surface(items, input),
                     [a, b, c] if [a, b, c].iter().all(|item| variables(item).is_empty()) => {
                         let [x, y, z] = system.cartesian([self.constant(a)?, self.constant(b)?, self.constant(c)?]);
                         Ok(Outcome::Plotted(Plot::Point3 { x, y, z }))
                     }
-                    _ => Err(MathError::new("error.unsupported", "")),
+                    [_, _, _] if items.iter().all(|item| only(item, &["t"])) => self.curve3(items, input),
+                    _ => Err(MathError::new("error.coords", "")),
                 };
             }
             (None, expr) if variables(expr).is_empty() => return Ok(Outcome::Value(self.constant(expr)?)),
@@ -1218,19 +1325,52 @@ impl Analysis<'_> {
                     .find(|coord| is_var(left, names[*coord]) && only(right, &free_names(*coord)))
                     .map(|coord| (coord, right))
                     .or_else(|| (0..3).find(|coord| is_var(right, names[*coord]) && only(left, &free_names(*coord))).map(|coord| (coord, left)));
-                found.ok_or_else(|| MathError::new("error.unsupported", ""))?
+                let Some(found) = found else { return self.implicit_coords(left, right, system) };
+                found
             }
         };
         let [u, v] = system.free(given);
         let over = free_names(given);
         let expr = self.compile(body, &move |name| over.contains(&name) || !is_reserved(name))?;
-        let span = |analysis: &mut Self, coord: usize, from: &str, to: &str| -> Result<Span, MathError> {
-            let (from, to) = analysis.bounds(from, to, system.default_span(coord), system.is_angle(coord))?;
-            Ok(Span { coord, from, to })
+        let span = |analysis: &mut Self, coord: usize, fields: [&'static str; 2], texts: [&str; 2]| -> Span {
+            let (from, to) = analysis.bounds(fields, texts, system.default_span(coord), system.is_angle(coord));
+            Span { coord, from, to }
         };
-        let u = span(self, u, &input.from, &input.to)?;
-        let v = span(self, v, &input.from2, &input.to2)?;
+        let u = span(self, u, RANGE, [&input.from, &input.to]);
+        let v = span(self, v, RANGE2, [&input.from2, &input.to2]);
         Ok(Outcome::Plotted(Plot::CoordSurface { expr, system, given, u, v }))
+    }
+
+    /// Any other equation in the coordinates of a system (and x, y, z): the zero set of left − right, its coordinates
+    /// written in x, y and z.
+    fn implicit_coords(&self, left: &Node, right: &Node, system: System) -> Result<Outcome, MathError> {
+        let allowed: Vec<&str> = SPACE.iter().copied().chain(system.keys()).collect();
+        if !only(left, &allowed) || !only(right, &allowed) || (variables(left).is_empty() && variables(right).is_empty()) {
+            return Err(MathError::new("error.unsupported", ""));
+        }
+        let mut difference = Node::Bin(BinOp::Sub, Box::new(left.clone()), Box::new(right.clone()));
+        for (key, value) in system.keys().into_iter().zip(system.of_cartesian()) {
+            if key != "z" {
+                substitute(&mut difference, key, &value);
+            }
+        }
+        Ok(Outcome::Plotted(Plot::Implicit3(self.compile(&difference, &|name| SPACE.contains(&name) || !is_reserved(name))?)))
+    }
+
+    /// A triple in u and v over the row's two ranges.
+    fn param_surface(&mut self, items: &[Node], input: &RowInput) -> Result<Outcome, MathError> {
+        let u = self.range(input);
+        let v = self.bounds(RANGE2, [&input.from2, &input.to2], (0.0, TAU), true);
+        let sweep = |analysis: &Self, node: &Node| analysis.compile(node, &|name| SURFACE_PARAMETERS.contains(&name) || !is_reserved(name));
+        let slots = SURFACE_PARAMETERS.map(|name| self.slots[name]);
+        Ok(Outcome::Plotted(Plot::ParamSurface { x: sweep(self, &items[0])?, y: sweep(self, &items[1])?, z: sweep(self, &items[2])?, u, v, slots, system: input.system }))
+    }
+
+    /// A triple in t over the row's range.
+    fn curve3(&mut self, items: &[Node], input: &RowInput) -> Result<Outcome, MathError> {
+        let (from, to) = self.range(input);
+        let along = |analysis: &Self, node: &Node| analysis.compile(node, &|name| name == "t" || !is_reserved(name));
+        Ok(Outcome::Plotted(Plot::Curve3 { x: along(self, &items[0])?, y: along(self, &items[1])?, z: along(self, &items[2])?, from, to, system: input.system }))
     }
 
     /// Rows of a 3D sheet: surfaces over two axes, space curves and points.
@@ -1242,25 +1382,14 @@ impl Analysis<'_> {
             analysis.compile(node, &move |name| axes.contains(&name) || !is_reserved(name))
         };
         // Level curves on the floor belong to surfaces along z; their settings are read only where they apply.
-        let floor = if input.floor { Some(self.levels(input)) } else { None };
-        let surface = |analysis: &Self, node: &Node, axis: Axis3| -> Result<Outcome, MathError> {
-            let floor = if axis == Axis3::Z { floor.clone().transpose()? } else { None };
+        let surface = |analysis: &mut Self, node: &Node, axis: Axis3| -> Result<Outcome, MathError> {
+            let floor = (input.floor && axis == Axis3::Z).then(|| analysis.levels(input));
             Ok(Outcome::Plotted(Plot::Surface { expr: over(analysis, node, axis.over())?, axis, floor }))
         };
         match (&statement.left, &statement.right) {
-            (None, Node::Tuple(items)) if self.sweeps(statement) => {
-                let u = self.bounds(&input.from, &input.to, (0.0, TAU), true)?;
-                let v = self.bounds(&input.from2, &input.to2, (0.0, TAU), true)?;
-                let sweep = |analysis: &Self, node: &Node| analysis.compile(node, &|name| SURFACE_PARAMETERS.contains(&name) || !is_reserved(name));
-                let slots = SURFACE_PARAMETERS.map(|name| self.slots[name]);
-                Ok(Outcome::Plotted(Plot::ParamSurface { x: sweep(self, &items[0])?, y: sweep(self, &items[1])?, z: sweep(self, &items[2])?, u, v, slots }))
-            }
+            (None, Node::Tuple(items)) if self.sweeps(statement) => self.param_surface(items, input),
             (None, Node::Tuple(items)) => match items.as_slice() {
-                [x, y, z] if [x, y, z].iter().all(|item| only(item, &["t"])) && [x, y, z].iter().any(|item| uses(item, "t")) => {
-                    let (from, to) = self.range(input)?;
-                    let along = |analysis: &Self, node: &Node| analysis.compile(node, &|name| name == "t" || !is_reserved(name));
-                    Ok(Outcome::Plotted(Plot::Curve3 { x: along(self, x)?, y: along(self, y)?, z: along(self, z)?, from, to }))
-                }
+                [_, _, _] if items.iter().all(|item| only(item, &["t"])) && items.iter().any(|item| uses(item, "t")) => self.curve3(items, input),
                 [x, y, z] if [x, y, z].iter().all(|item| variables(item).is_empty()) => {
                     Ok(Outcome::Plotted(Plot::Point3 { x: self.constant(x)?, y: self.constant(y)?, z: self.constant(z)? }))
                 }
@@ -1306,24 +1435,29 @@ impl Analysis<'_> {
 pub fn analyze(mode: Mode, inputs: &[RowInput]) -> Sheet {
     let complex_names = matches!(mode, Mode::Complex | Mode::ComplexSpace);
     SHEET_MODE.with(|current| current.set(mode));
-    // Other spellings of a coordinate: t for θ on the polar sheet (except in a parametric pair), θ and ρ for φ and
-    // r on the cylindrical sheet, r for ρ on the spherical one.
+    // Other spellings of a coordinate: t for θ on the polar sheet (except in a parametric pair); the rows of a curvilinear
+    // system bring their own.
     let aliases: &[(&str, &str)] = match mode {
         Mode::Polar => &[("t", "θ")],
-        Mode::Cylindrical => &[("θ", "φ"), ("ρ", "r")],
-        Mode::Spherical => &[("r", "ρ")],
         _ => &[],
     };
+    let system = |input: &RowInput| if mode == Mode::Space { input.system } else { None };
     let tokens: Vec<Option<Result<Vec<Tok>, MathError>>> =
         inputs.iter().map(|input| (input.table.is_none() && !input.text.trim().is_empty()).then(|| tokenize(&input.text))).collect();
-    let user_functions: HashSet<String> = tokens.iter().flatten().flatten().filter_map(|tokens| defined_function(tokens)).collect();
+    let user_functions: HashSet<String> = inputs
+        .iter()
+        .zip(&tokens)
+        .filter_map(|(input, tokens)| defined_function(tokens.as_ref()?.as_ref().ok()?).filter(|name| !system(input).is_some_and(|system| system.spellings().iter().any(|(letter, _)| letter == name))))
+        .collect();
     let statements: Vec<Option<Result<Statement, MathError>>> = tokens
         .into_iter()
-        .map(|tokens| {
+        .zip(inputs)
+        .map(|(tokens, input)| {
+            let system = system(input);
             tokens.map(|tokens| {
-                tokens.and_then(|tokens| parse(&tokens, &user_functions)).map(|mut statement| {
+                tokens.and_then(|tokens| parse(&tokens, &callable(&user_functions, system))).map(|mut statement| {
                     if !(mode == Mode::Polar && matches!(statement.right, Node::Tuple(_))) {
-                        for (from, to) in aliases {
+                        for (from, to) in aliases.iter().chain(system.map_or(&[][..], System::spellings)) {
                             rename(&mut statement.right, from, to);
                             if let Some(left) = statement.left.as_mut() {
                                 rename(left, from, to);
@@ -1363,14 +1497,14 @@ pub fn analyze(mode: Mode, inputs: &[RowInput]) -> Sheet {
     }
 
     let mut slots: HashMap<String, usize> = [("x", X), ("y", Y), ("t", T), ("θ", THETA), ("z", Z)].map(|(name, slot)| (name.to_string(), slot)).into();
-    if let Some(system) = mode.system() {
-        for (name, slot) in system.names().into_iter().zip(system.slots()) {
-            slots.insert(name.to_string(), slot);
-        }
-    }
     let mut env = vec![0.0; SLOTS];
     let mut cenv = vec![C64::real(0.0); SLOTS];
     if mode == Mode::Space {
+        for system in [System::Cylindrical, System::Spherical] {
+            for (name, slot) in system.keys().into_iter().zip(system.slots()) {
+                slots.insert(name.to_string(), slot);
+            }
+        }
         for name in SURFACE_PARAMETERS {
             slots.insert(name.to_string(), env.len());
             env.push(0.0);
@@ -1432,11 +1566,13 @@ pub fn analyze(mode: Mode, inputs: &[RowInput]) -> Sheet {
         cfunctions,
         state: HashMap::new(),
         errors: HashMap::new(),
+        user_functions: &user_functions,
+        faults: Vec::new(),
     };
     let mut rows = Vec::with_capacity(inputs.len());
     for (row, input) in inputs.iter().enumerate() {
         if let Some(cells) = &input.table {
-            rows.push(Row { outcome: analysis.table(mode, cells, input.connect), hidden: input.hidden, flow: false });
+            rows.push(Row { outcome: analysis.table(mode, cells, input.connect), hidden: input.hidden, faults: Vec::new(), flow: false });
             continue;
         }
         let outcome = match (&statements[row], definition_rows.get(&row)) {
@@ -1453,11 +1589,7 @@ pub fn analyze(mode: Mode, inputs: &[RowInput]) -> Sheet {
                     Definition::Parameter(_) => Outcome::Parameter {
                         name: name.clone(),
                         value: analysis.env[analysis.slots[name]],
-                        slider: match &statement.right {
-                            Node::Num(_) => true,
-                            Node::Neg(inner) => matches!(**inner, Node::Num(_)),
-                            _ => false,
-                        },
+                        slider: literal(&statement.right) && analysis.env[analysis.slots[name]].is_finite(),
                     },
                     Definition::Function { params, .. } if params == &["z"] && mode == Mode::ComplexSpace => {
                         let body = analysis.cfunctions[analysis.function_index[name].0].body.clone();
@@ -1466,17 +1598,13 @@ pub fn analyze(mode: Mode, inputs: &[RowInput]) -> Sheet {
                     // `f(x, y) = …` draws its level curves on the Cartesian sheet and its surface z = f(x, y) in 3D.
                     Definition::Function { params, .. } if params == &["x", "y"] && matches!(mode, Mode::Cartesian | Mode::Trig) => {
                         let body = analysis.functions[analysis.function_index[name].0].body.clone();
-                        match analysis.levels(input) {
-                            Ok(levels) => Outcome::Plotted(Plot::Contour { field: Field::Real(body), levels, name: name.clone() }),
-                            Err(error) => Outcome::Error(error),
-                        }
+                        let levels = analysis.levels(input);
+                        Outcome::Plotted(Plot::Contour { field: Field::Real(body), levels, name: name.clone() })
                     }
-                    Definition::Function { params, .. } if params == &["x", "y"] && mode == Mode::Space => {
+                    Definition::Function { params, .. } if params == &["x", "y"] && mode == Mode::Space && input.system.is_none() => {
                         let expr = analysis.functions[analysis.function_index[name].0].body.clone();
-                        match input.floor.then(|| analysis.levels(input)).transpose() {
-                            Ok(floor) => Outcome::Plotted(Plot::Surface { expr, axis: Axis3::Z, floor }),
-                            Err(error) => Outcome::Error(error),
-                        }
+                        let floor = input.floor.then(|| analysis.levels(input));
+                        Outcome::Plotted(Plot::Surface { expr, axis: Axis3::Z, floor })
                     }
                     Definition::Function { params, .. } if params == &["x"] && !analysis.complex => {
                         let index = analysis.function_index[name].0;
@@ -1487,9 +1615,18 @@ pub fn analyze(mode: Mode, inputs: &[RowInput]) -> Sheet {
             },
             (Some(Ok(_)), None) => analysis.plot(mode, row, input).unwrap_or_else(Outcome::Error),
         };
-        rows.push(Row { outcome, hidden: input.hidden, flow: input.flow });
+        let faults = std::mem::take(&mut analysis.faults);
+        let hidden = input.hidden || faults.iter().any(|fault| fault.field != STEP);
+        rows.push(Row { outcome, hidden, faults, flow: input.flow });
     }
-    Sheet { env: analysis.env, functions: analysis.functions, cenv: analysis.cenv, cfunctions: analysis.cfunctions, rows, meshes: HashMap::new(), time: 0.0 }
+    Sheet { env: analysis.env, functions: analysis.functions, cenv: analysis.cenv, cfunctions: analysis.cfunctions, rows, meshes: HashMap::new(), streams: HashMap::new() }
+}
+
+/// The 3D sheet with every row in one system.
+#[cfg(test)]
+pub fn analyze_in(system: System, inputs: &[RowInput]) -> Sheet {
+    let inputs: Vec<RowInput> = inputs.iter().map(|input| RowInput { system: Some(system), ..input.clone() }).collect();
+    analyze(Mode::Space, &inputs)
 }
 
 #[cfg(test)]
@@ -1504,6 +1641,11 @@ mod tests {
         analyze(mode, &inputs)
     }
 
+    fn sheet_in(system: System, texts: &[&str]) -> Sheet {
+        let inputs: Vec<RowInput> = texts.iter().map(|text| RowInput { text: text.to_string(), ..RowInput::default() }).collect();
+        analyze_in(system, &inputs)
+    }
+
     fn at(sheet: &mut Sheet, row: usize, slot: usize, value: f64) -> f64 {
         let expr = match sheet.rows[row].plot() {
             Some(Plot::FunctionX(expr) | Plot::FunctionY(expr) | Plot::Implicit(Field::Real(expr))) => expr.clone(),
@@ -1512,6 +1654,58 @@ mod tests {
         };
         sheet.env[slot] = value;
         eval(&expr, &mut sheet.env, &sheet.functions)
+    }
+
+    fn fault<'a>(sheet: &'a Sheet, row: usize, field: &str) -> &'a MathError {
+        match sheet.rows[row].faults.as_slice() {
+            [fault] if fault.field == field => &fault.error,
+            other => panic!("row {row} has no single fault in {field}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fields_and_cells_call_the_functions_of_the_sheet() {
+        let field = |text: &str, to: &str, step: &str| RowInput { text: text.into(), to: to.into(), step: step.into(), ..RowInput::default() };
+        let sheet = analyze(Mode::Cartesian, &[field("(cos t, sin t)", "f(1) + f'(2)", ""), field("f(x) = x^2", "", ""), field("(t, t)", "f", ""), field("(t, t)", "f(q)", ""), field("(t, t)", "h(1)", "")]);
+        assert!(matches!(sheet.rows[0].plot(), Some(Plot::Curve { to, .. }) if (*to - 5.0).abs() < 1e-9), "{:?}", sheet.rows[0].faults);
+        assert_eq!(fault(&sheet, 2, "to").key, "error.unknown");
+        assert_eq!(fault(&sheet, 3, "to").missing, ["q"]);
+        assert_eq!(fault(&sheet, 4, "to").missing, ["h"]);
+        let levels = analyze(Mode::Cartesian, &[field("g(x, y) = x y", "", "f(2)"), field("f(x) = x / 4", "", "")]);
+        assert!(matches!(levels.rows[0].plot(), Some(Plot::Contour { levels: Levels { step: Some(step), .. }, .. }) if *step == 0.5));
+        let cells = RowInput { table: Some(vec![["f(1)".into(), "f(3)".into()]]), ..RowInput::default() };
+        let table = analyze(Mode::Cartesian, &[cells, field("f(x) = x + 1", "", "")]);
+        assert!(matches!(table.rows[0].plot(), Some(Plot::Table { points, bad, .. }) if points == &[[2.0, 4.0]] && bad.is_empty()));
+    }
+
+    #[test]
+    fn written_numbers_are_sliders() {
+        let slider = |text: &str| match &sheet(Mode::Cartesian, &[text, "k = 2", "f(x) = x"]).rows[0].outcome {
+            Outcome::Parameter { slider, .. } => *slider,
+            other => panic!("{text}: {other:?}"),
+        };
+        for text in ["a = 2", "a = -2", "a = 0,5", "a = pi", "a = -2pi/3", "a = 1/2", "a = e", "a = \\pi / 4"] {
+            assert!(slider(text), "{text}");
+        }
+        for text in ["a = k", "a = 2 k", "a = 1 + 1", "a = sin 1", "a = f(1)", "a = 1/0", "a = inf"] {
+            assert!(!slider(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_bound_keeps_the_row_and_its_fields() {
+        let input = |text: &str, from: &str, to: &str| RowInput { text: text.into(), from: from.into(), to: to.into(), ..RowInput::default() };
+        for (mode, text) in [(Mode::Cartesian, "(prod(n, 1, 2, t/n), sin t)"), (Mode::Polar, "r = θ"), (Mode::Space, "(cos t, sin t, t)")] {
+            for (to, key) in [("p", "error.unknown"), ("2*", "error.incomplete"), ("-", "error.incomplete"), ("$", "error.unexpected"), ("t = 1", "error.unexpected"), ("∞", "error.range"), ("0", "error.range"), ("ln(-1)", "error.range")] {
+                let sheet = analyze(mode, &[input(text, "", to)]);
+                assert_eq!(fault(&sheet, 0, "to").key, key, "{to}");
+                assert!(sheet.rows[0].plot().is_some() && sheet.rows[0].hidden, "{text} to {to}");
+            }
+            let sheet = analyze(mode, &[input(text, "", "pi"), input(text, "2pi", ""), input(text, "q", "p")]);
+            assert!(sheet.rows[0].faults.is_empty() && !sheet.rows[0].hidden);
+            assert_eq!(fault(&sheet, 1, "from").key, "error.range");
+            assert_eq!(sheet.rows[2].faults.iter().map(|fault| fault.field).collect::<Vec<_>>(), RANGE);
+        }
     }
 
     fn error(sheet: &Sheet, row: usize) -> &MathError {
@@ -1597,7 +1791,7 @@ mod tests {
         (plane.env[X], plane.env[Y]) = (1.0, 2.0);
         assert_eq!((eval(&x, &mut plane.env, &plane.functions), eval(&y, &mut plane.env, &plane.functions)), (-2.0, 1.0));
         // Only the Cartesian sheet reads a pair in x and y as a field.
-        assert_eq!(error(&sheet(Mode::Parametric, &["(-y, x)"]), 0).key, "error.pair");
+        assert_eq!(error(&sheet(Mode::Polar, &["(-y, x)"]), 0).key, "error.pair");
         assert_eq!(error(&sheet(Mode::Polar, &["F(x, y) = (-y, x)"]), 0).key, "error.field");
         let space = sheet(Mode::Space, &["F(x, y, z) = (-y, x, z / 4)", "(y, -x, 1)", "F(x, y) = (1, 2)", "(1, 2, 3)", "(cos t, sin t, t)", "(u cos v, u sin v, v)", "(x, y, t)"]);
         assert!(matches!(space.rows[0].plot(), Some(Plot::Field3 { .. })), "{:?}", space.rows[0].outcome);
@@ -1642,8 +1836,11 @@ mod tests {
         assert_eq!(levels(&plane, 0), Levels { count: DEFAULT_LEVELS, step: None });
         assert!(matches!(plane.rows[0].plot(), Some(Plot::Contour { name, .. }) if name == "f"));
         assert_eq!(levels(&plane, 1), Levels { count: 5, step: Some(0.5) });
-        assert_eq!(error(&plane, 2).key, "error.step");
-        assert_eq!(error(&plane, 3).missing, ["q"]);
+        // A wrong step keeps the row and its fields; the levels are automatic meanwhile.
+        assert_eq!(fault(&plane, 2, STEP).key, "error.step");
+        assert_eq!(fault(&plane, 3, STEP).missing, ["q"]);
+        assert_eq!(levels(&plane, 3), Levels { count: DEFAULT_LEVELS, step: None });
+        assert!(!plane.rows[3].hidden);
         assert_eq!(levels(&plane, 4).count, MAX_LEVELS);
         // A two-variable function stays callable, and one in other names is only defined.
         assert!(matches!(plane.rows[5].plot(), Some(Plot::FunctionX(_))));
@@ -1657,7 +1854,8 @@ mod tests {
         assert!(matches!(space.rows[2].plot(), Some(Plot::Surface { floor: Some(Levels { step: Some(2.0), .. }), .. })));
         assert!(matches!(space.rows[3].plot(), Some(Plot::Surface { floor: Some(_), .. })));
         assert!(matches!(space.rows[4].plot(), Some(Plot::Surface { axis: Axis3::X, floor: None, .. })));
-        assert_eq!(error(&space, 5).key, "error.step");
+        assert_eq!(fault(&space, 5, STEP).key, "error.step");
+        assert!(matches!(space.rows[5].plot(), Some(Plot::Surface { floor: Some(Levels { step: None, .. }), .. })));
     }
 
     #[test]
@@ -1845,7 +2043,7 @@ mod tests {
         let defined = self::sheet(Mode::Space, &["tangent(x y / 4, a, b)", "a = 2", "b = -4"]);
         assert!(matches!(defined.rows[0].plot(), Some(Plot::TangentPlane { point, gradient, .. }) if *point == [2.0, -4.0, -2.0] && *gradient == [-1.0, 0.5]));
         // The other 3D sheets have no tangent planes, and a plane needs two coordinates.
-        assert_eq!(error(&self::sheet(Mode::Cylindrical, &["tangent(r, 1, 2)"]), 0).key, "error.unsupported");
+        assert_eq!(error(&self::sheet_in(System::Cylindrical, &["tangent(r, 1, 2)"]), 0).key, "error.unsupported");
         assert_eq!(error(&self::sheet(Mode::Cartesian, &["f(x) = x", "tangent(f, 1, 2)"]), 1).key, "error.arity");
     }
 
@@ -1860,12 +2058,12 @@ mod tests {
         assert_eq!(at(&mut sheet, 0, THETA, 0.0), 2.0);
         assert!(matches!(sheet.rows[1].plot(), Some(Plot::Polar { to, .. }) if *to == std::f64::consts::PI));
         assert!(sheet.rows[1].hidden);
-        assert_eq!(error(&sheet, 2).key, "error.range");
+        assert_eq!(fault(&sheet, 2, "to").key, "error.range");
     }
 
     #[test]
     fn parametric_sheets_want_pairs() {
-        let sheet = sheet(Mode::Parametric, &["cos t", "(2cos t, sin(2t))"]);
+        let sheet = sheet(Mode::Cartesian, &["cos t", "(2cos t, sin(2t))"]);
         assert_eq!(error(&sheet, 0).key, "error.pair");
         assert!(matches!(sheet.rows[1].plot(), Some(Plot::Curve { .. })));
     }
@@ -1895,8 +2093,8 @@ mod tests {
         assert!(matches!(sheet.rows[0].outcome, Outcome::Parameter { value, .. } if value == 2.0));
         // Polar and parametric sheets take tables too (Cartesian x and y); 3D and complex sheets refuse them.
         assert!(matches!(table(Mode::Polar, &[], &[["1", "1"]]).rows[0].plot(), Some(Plot::Table { .. })));
-        assert!(matches!(table(Mode::Parametric, &[], &[["1", "1"]]).rows[0].plot(), Some(Plot::Table { .. })));
-        for mode in [Mode::Space, Mode::Complex, Mode::Cylindrical] {
+        assert!(matches!(table(Mode::Cartesian, &[], &[["1", "1"]]).rows[0].plot(), Some(Plot::Table { .. })));
+        for mode in [Mode::Space, Mode::Complex] {
             assert_eq!(error(&table(mode, &[], &[["1", "1"]]), 0).key, "error.table");
         }
         let long: Vec<[&str; 2]> = (0..MAX_TABLE_ROWS + 50).map(|_| ["1", "2"]).collect();
@@ -1963,7 +2161,6 @@ mod tests {
         (sheet.env[X], sheet.env[Y]) = (1.0, 1.0);
         assert_eq!(eval(&field, &mut sheet.env, &sheet.functions), 0.0);
         // Equations in x, y, z stay unsupported on the other 3D sheets.
-        assert_eq!(error(&self::sheet(Mode::Cylindrical, &["x^2 + y^2 + z^2 = 4"]), 0).key, "error.unsupported");
     }
 
     #[test]
@@ -1988,12 +2185,13 @@ mod tests {
         assert!(matches!(defined.rows[0].plot(), Some(Plot::Point3 { x, y, z }) if (*x, *y, *z) == (2.0, 0.0, 0.0)), "{:?}", defined.rows[0].outcome);
         assert!(matches!(&defined.rows[1].outcome, Outcome::Parameter { name, slider: true, .. } if name == "u"));
         // u and v stay ordinary names on every other sheet.
-        assert_eq!(error(&self::sheet(Mode::Cylindrical, &["(u cos v, u sin v, u)"]), 0).missing, ["u", "v"]);
+        assert_eq!(error(&self::sheet(Mode::Cartesian, &["u + v + x"]), 0).missing, ["u", "v"]);
         let input = |from: &str, to: &str, from2: &str, to2: &str| RowInput { text: "(u cos v, u sin v, v)".into(), from: from.into(), to: to.into(), from2: from2.into(), to2: to2.into(), hidden: false, ..RowInput::default() };
         let ranged = analyze(Mode::Space, &[input("-1", "1", "0", "4π"), input("0", "∞", "", ""), input("", "", "k", "1")]);
         assert!(matches!(ranged.rows[0].plot(), Some(Plot::ParamSurface { u, v, .. }) if *u == (-1.0, 1.0) && *v == (0.0, 4.0 * PI)));
-        assert_eq!(error(&ranged, 1).key, "error.range");
-        assert_eq!(error(&ranged, 2).missing, ["k"]);
+        assert_eq!(fault(&ranged, 1, "to").key, "error.range");
+        assert_eq!(fault(&ranged, 2, "from2").missing, ["k"]);
+        assert!(matches!(ranged.rows[2].plot(), Some(Plot::ParamSurface { .. })) && ranged.rows[2].hidden);
     }
 
     fn coords(sheet: &Sheet, row: usize) -> (usize, Span, Span) {
@@ -2005,7 +2203,7 @@ mod tests {
 
     #[test]
     fn cylindrical_rows_give_one_coordinate_over_the_other_two() {
-        let mut sheet = sheet(Mode::Cylindrical, &[
+        let mut sheet = self::sheet_in(System::Cylindrical, &[
             "r = 2", "z = r^2", "r = 1 + cos(φ)", "z = phi / 2", "φ = π/4", "r^2 / 4", "z = r", "rho = 1 + cos(theta)", "r = a z", "a = 0.5", "x = 1",
             "(2, π/2, 3)", "r < 2", "y = r", "f(u) = u^2", "r = f(φ)",
         ]);
@@ -2022,10 +2220,10 @@ mod tests {
         assert_eq!(coords(&sheet, 7).0, 0);
         assert_eq!(coords(&sheet, 8).0, 0);
         assert!(matches!(&sheet.rows[9].outcome, Outcome::Parameter { name, slider: true, .. } if name == "a"));
-        assert_eq!(error(&sheet, 10).key, "error.unsupported");
+        assert!(matches!(sheet.rows[10].plot(), Some(Plot::Implicit3(_))));
         assert!(matches!(sheet.rows[11].plot(), Some(Plot::Point3 { x, y, z }) if x.abs() < 1e-12 && (*y - 2.0).abs() < 1e-12 && *z == 3.0));
         assert_eq!(error(&sheet, 12).key, "error.unsupported");
-        assert_eq!(error(&sheet, 13).key, "error.unsupported");
+        assert!(matches!(sheet.rows[13].plot(), Some(Plot::Implicit3(_))));
         assert_eq!(coords(&sheet, 15).0, 0);
         let Some(Plot::CoordSurface { expr, .. }) = sheet.rows[2].plot().cloned() else { unreachable!() };
         sheet.env[PHI] = 0.0;
@@ -2038,7 +2236,7 @@ mod tests {
     #[test]
     fn cylindrical_ranges_take_angles_finite_and_heights_open() {
         let input = |text: &str, from: &str, to: &str, from2: &str, to2: &str| RowInput { text: text.into(), from: from.into(), to: to.into(), from2: from2.into(), to2: to2.into(), hidden: false, ..RowInput::default() };
-        let sheet = analyze(Mode::Cylindrical, &[
+        let sheet = analyze_in(System::Cylindrical, &[
             input("r = 2", "0", "π", "-1", "3"),
             input("r = 2", "", "", "-inf", "∞"),
             input("r = 2", "0", "∞", "", ""),
@@ -2048,15 +2246,16 @@ mod tests {
         let (_, u, v) = coords(&sheet, 0);
         assert_eq!((u.from, u.to, v.from, v.to), (0.0, PI, -1.0, 3.0));
         assert_eq!(coords(&sheet, 1).2, Span { coord: 2, from: f64::NEG_INFINITY, to: f64::INFINITY });
-        assert_eq!(error(&sheet, 2).key, "error.range");
-        assert_eq!(error(&sheet, 3).missing, ["k"]);
-        assert_eq!(error(&sheet, 4).key, "error.range");
+        assert_eq!(fault(&sheet, 2, "to").key, "error.range");
+        assert_eq!(fault(&sheet, 3, "to2").missing, ["k"]);
+        assert_eq!(fault(&sheet, 4, "to2").key, "error.range");
+        assert!(sheet.rows[0].faults.is_empty() && !sheet.rows[0].hidden);
         assert_eq!(System::Cylindrical.cartesian([2.0, PI, 1.0]).map(|value| (value * 1e9).round() / 1e9), [-2.0, 0.0, 1.0]);
     }
 
     #[test]
     fn spherical_rows_read_the_mathematics_convention() {
-        let mut sheet = sheet(Mode::Spherical, &[
+        let mut sheet = self::sheet_in(System::Spherical, &[
             "ρ = 2", "rho = 1 + cos(theta)", "φ = π/4", "phi = pi/4", "θ = π/3", "1 + cos(φ)", "r = 3", "ρ = a", "a = 1.5", "(2, 0, π/2)", "z = 1", "ρ > 1",
         ]);
         assert_eq!(coords(&sheet, 0), (0, Span { coord: 1, from: 0.0, to: TAU }, Span { coord: 2, from: 0.0, to: PI }));
@@ -2071,7 +2270,7 @@ mod tests {
         assert_eq!(coords(&sheet, 7).0, 0);
         assert!(matches!(&sheet.rows[8].outcome, Outcome::Parameter { name, slider: true, .. } if name == "a"));
         assert!(matches!(sheet.rows[9].plot(), Some(Plot::Point3 { x, y, z }) if (*x - 2.0).abs() < 1e-12 && y.abs() < 1e-12 && z.abs() < 1e-12));
-        assert_eq!(error(&sheet, 10).key, "error.unsupported");
+        assert!(matches!(sheet.rows[10].plot(), Some(Plot::Implicit3(_))));
         assert_eq!(error(&sheet, 11).key, "error.unsupported");
         let Some(Plot::CoordSurface { expr, .. }) = sheet.rows[1].plot().cloned() else { unreachable!() };
         sheet.env[THETA] = PI;
@@ -2082,9 +2281,94 @@ mod tests {
         assert_eq!(at([2.0, PI / 2.0, PI / 2.0]), [0.0, 2.0, 0.0]);
         assert_eq!(at([2.0, 0.0, PI]), [0.0, 0.0, -2.0]);
         let inputs = [RowInput { text: "ρ = 2".into(), from2: "0".into(), to2: "π/4".into(), ..RowInput::default() }, RowInput { text: "φ = π/4".into(), to2: "∞".into(), from: "0".into(), to: "inf".into(), ..RowInput::default() }];
-        let ranged = analyze(Mode::Spherical, &inputs);
+        let ranged = analyze_in(System::Spherical, &inputs);
         assert_eq!(coords(&ranged, 0).2, Span { coord: 2, from: 0.0, to: PI / 4.0 });
-        assert_eq!(error(&ranged, 1).key, "error.range");
+        assert_eq!(fault(&ranged, 1, "to").key, "error.range");
+    }
+
+    /// Rows of one sheet, each in its own coordinates: c cylindrical, s spherical, x neither.
+    fn mixed(rows: &[(char, &str)]) -> Sheet {
+        let inputs: Vec<RowInput> = rows
+            .iter()
+            .map(|(system, text)| RowInput { text: text.to_string(), system: match system { 'c' => Some(System::Cylindrical), 's' => Some(System::Spherical), _ => None }, ..RowInput::default() })
+            .collect();
+        analyze(Mode::Space, &inputs)
+    }
+
+    #[test]
+    fn rows_of_one_sheet_keep_their_own_coordinates() {
+        let sheet = mixed(&[
+            ('c', "r = 2"), ('s', "r = a"), ('x', "z = a x"), ('x', "a = 2"), ('c', "φ = π/4"), ('s', "φ = π/4"), ('x', "φ = π/4"), ('x', "r = 2"), ('x', "z = φ x"), ('c', "z = φ"), ('x', "ρ = 3"),
+            ('s', "ρ = 1"), ('x', "z = ρ"),
+        ]);
+        assert_eq!((coords(&sheet, 0).0, coords(&sheet, 1).0), (0, 0));
+        assert!(matches!(sheet.rows[1].plot(), Some(Plot::CoordSurface { system: System::Spherical, .. })));
+        assert!(matches!(sheet.rows[2].plot(), Some(Plot::Surface { .. })));
+        // φ is the azimuth of a cylindrical row, the polar angle of a spherical one and a slider on the others.
+        assert!(matches!(sheet.rows[4].plot(), Some(Plot::CoordSurface { system: System::Cylindrical, given: 1, .. })));
+        assert!(matches!(sheet.rows[5].plot(), Some(Plot::CoordSurface { system: System::Spherical, given: 2, .. })));
+        assert!(matches!(&sheet.rows[6].outcome, Outcome::Parameter { name, slider: true, .. } if name == "φ"));
+        assert_eq!(error(&sheet, 7).key, "error.unsupported");
+        assert!(matches!(sheet.rows[8].plot(), Some(Plot::Surface { .. })));
+        assert_eq!(coords(&sheet, 9).0, 2);
+        assert!(matches!(&sheet.rows[10].outcome, Outcome::Parameter { name, .. } if name == "ρ"));
+        assert_eq!(coords(&sheet, 11).0, 0);
+        assert!(matches!(sheet.rows[12].plot(), Some(Plot::Surface { .. })));
+        // Sliders and functions are shared; a function defined on a curvilinear row is called from any row.
+        let shared = mixed(&[('c', "f(φ) = 1 + cos(φ)"), ('s', "ρ = f(θ) b"), ('c', "r = f(φ)"), ('x', "z = f(x)"), ('x', "b = 2"), ('x', "φ(x) = x"), ('c', "z = φ(1 + 2)"), ('x', "z = φ(y)")]);
+        for row in [1, 2, 3, 7] {
+            assert!(shared.rows[row].plot().is_some(), "row {row}: {:?}", shared.rows[row].outcome);
+        }
+        // A cylindrical row's φ multiplies a bracket, whatever function another row names φ.
+        assert_eq!(coords(&shared, 6).0, 2);
+        // The same triple is a point of the row's own coordinates.
+        let points = mixed(&[('x', "(2, π/2, 3)"), ('c', "(2, π/2, 3)"), ('s', "(2, π/2, 3)")]);
+        let place = |row: usize| match points.rows[row].plot() {
+            Some(Plot::Point3 { x, y, z }) => [*x, *y, *z].map(|value| (value * 1e6).round() / 1e6),
+            other => panic!("row {row} is no point: {other:?}"),
+        };
+        assert_eq!(place(0), [2.0, 1.570796, 3.0]);
+        assert_eq!(place(1), [0.0, 2.0, 3.0]);
+        assert_eq!(place(2), [0.0, 0.28224, -1.979985]);
+        let value = |row: usize, sheet: &Sheet| match sheet.rows[row].plot() {
+            Some(Plot::Volume { value, .. }) => *value,
+            other => panic!("row {row} is no volume: {other:?}"),
+        };
+        let integrals = mixed(&[('x', "int(1, 0, 2, 0, 2π, 0, 1)"), ('c', "int(1, 0, 2, 0, 2π, 0, 1)"), ('s', "int(1, 0, 2, 0, 2π, 0, 1)")]);
+        assert!((value(0, &integrals) - 4.0 * PI).abs() < 1e-8);
+        assert!((value(1, &integrals) - 4.0 * PI).abs() < 1e-8);
+        assert!((value(2, &integrals) - 16.0 * PI / 3.0 * (1.0 - 1.0_f64.cos())).abs() < 1e-8);
+        // Other sheets do not know the systems.
+        let plane = analyze(Mode::Cartesian, &[RowInput { text: "φ = 2".into(), system: Some(System::Spherical), ..RowInput::default() }]);
+        assert!(matches!(&plane.rows[0].outcome, Outcome::Parameter { .. }));
+    }
+
+    #[test]
+    fn curvilinear_rows_take_curves_surfaces_and_other_equations() {
+        let sheet = mixed(&[
+            ('c', "(2, t, t / 4)"), ('s', "(3, t, π/4)"), ('c', "(2 + cos v, u, sin v)"), ('s', "(1 + v, u, v)"), ('c', "r^2 + z^2 = 9"), ('s', "ρ cos(φ) = 1"), ('c', "x^2 + y^2 = r"), ('c', "F(x, y, z) = (x, y, z)"),
+            ('c', "(r, 1, 2)"), ('s', "tangent(x y, 1, 2)"), ('c', "r < 2"), ('s', "(1, 2)"), ('c', "2 = 3"),
+        ]);
+        assert!(matches!(sheet.rows[0].plot(), Some(Plot::Curve3 { system: Some(System::Cylindrical), .. })));
+        assert!(matches!(sheet.rows[1].plot(), Some(Plot::Curve3 { system: Some(System::Spherical), .. })));
+        assert!(matches!(sheet.rows[2].plot(), Some(Plot::ParamSurface { system: Some(System::Cylindrical), .. })));
+        assert!(matches!(sheet.rows[3].plot(), Some(Plot::ParamSurface { system: Some(System::Spherical), .. })));
+        for row in [4, 5, 6] {
+            assert!(matches!(sheet.rows[row].plot(), Some(Plot::Implicit3(_))), "row {row}: {:?}", sheet.rows[row].outcome);
+        }
+        assert_eq!(error(&sheet, 7).key, "error.field");
+        assert_eq!(error(&sheet, 8).key, "error.coords");
+        assert_eq!(error(&sheet, 9).key, "error.unsupported");
+        assert_eq!(error(&sheet, 10).key, "error.unsupported");
+        assert_eq!(error(&sheet, 11).key, "error.coords");
+        assert_eq!(error(&sheet, 12).key, "error.unsupported");
+        // No message carries the mark that sets a coordinate apart.
+        let text = crate::protocol::write_outcomes(&mixed(&[('c', "z = sum(r, 1, 2, r)"), ('s', "f(θ) = θ + φ"), ('c', "z = f'(r)")]));
+        assert!(!text.contains(['\u{e000}', '\u{e001}']), "{text}");
+        let mut sphere = mixed(&[('c', "r^2 + z^2 = 9")]);
+        let Some(Plot::Implicit3(field)) = sphere.rows[0].plot().cloned() else { unreachable!() };
+        (sphere.env[X], sphere.env[Y], sphere.env[Z]) = (1.0, 2.0, 2.0);
+        assert!(eval(&field, &mut sphere.env, &sphere.functions).abs() < 1e-12);
     }
 
     fn complex_point(sheet: &Sheet, row: usize) -> (f64, f64, String) {
@@ -2181,7 +2465,7 @@ mod tests {
             other => panic!("row {row} is no volume: {other:?}"),
         };
         // A cylinder, a cone under z = r, the cone between z = r and z = 2, and r² over the cylinder.
-        let cylindrical = sheet(Mode::Cylindrical, &["int(1, 0, 2, 0, 2π, 0, 3)", "int(r, 0, 2, 0, 2π)", "int(1, 0, 2, 0, 2π, r, 2)", "int(r^2, 0, 1, 0, 2π, 0, 1)", "int(1, 0, 2, 0, theta, 0, 3)"]);
+        let cylindrical = sheet_in(System::Cylindrical, &["int(1, 0, 2, 0, 2π, 0, 3)", "int(r, 0, 2, 0, 2π)", "int(1, 0, 2, 0, 2π, r, 2)", "int(r^2, 0, 1, 0, 2π, 0, 1)", "int(1, 0, 2, 0, theta, 0, 3)"]);
         assert!((value(&cylindrical, 0) - 12.0 * PI).abs() < 1e-8);
         assert!((value(&cylindrical, 1) - 16.0 * PI / 3.0).abs() < 1e-8);
         assert!((value(&cylindrical, 2) - 8.0 * PI / 3.0).abs() < 1e-8);
@@ -2189,7 +2473,7 @@ mod tests {
         assert!(matches!(&cylindrical.rows[4].outcome, Outcome::Error(_)));
         assert!(matches!(cylindrical.rows[0].plot(), Some(Plot::Volume { system: Some(System::Cylindrical), triple: true, .. })));
         // The ball of radius 2, the ice-cream cone below φ = π/4, and no double integral on this sheet.
-        let spherical = sheet(Mode::Spherical, &["int(1, 0, 2, 0, 2π, 0, π)", "int(1, 0, 2, 0, 2π, 0, π/4)", "int(ρ, 0, 1, 0, 2π, 0, π)", "int(1, 0, 2, 0, 2π)"]);
+        let spherical = sheet_in(System::Spherical, &["int(1, 0, 2, 0, 2π, 0, π)", "int(1, 0, 2, 0, 2π, 0, π/4)", "int(ρ, 0, 1, 0, 2π, 0, π)", "int(1, 0, 2, 0, 2π)"]);
         assert!((value(&spherical, 0) - 32.0 * PI / 3.0).abs() < 1e-8);
         assert!((value(&spherical, 1) - 16.0 * PI / 3.0 * (1.0 - (PI / 4.0).cos())).abs() < 1e-8);
         assert!((value(&spherical, 2) - PI).abs() < 1e-8);

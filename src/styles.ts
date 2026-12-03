@@ -149,6 +149,18 @@ button.grapher-handle:hover { color:var(--text-color); }
 .grapher-panel .grapher-input:is(:focus, :focus-visible) { outline:none; border:none; box-shadow:none; background:transparent; }
 .grapher-panel .grapher-bound:is(:focus, :focus-visible) { outline:none; box-shadow:none; }
 
+/* The line of an expression: its field and, in 3D, the letters of its coordinates. */
+.grapher-line { display:flex; align-items:center; gap:4px; min-width:0; }
+.grapher-line > .grapher-field { flex:1 1 auto; }
+.grapher-coordinates { flex:0 0 auto; align-self:flex-start; height:20px; margin-top:2px; padding:0 5px; border:none; border-radius:var(--radius-sm);
+  background:transparent; color:var(--text-secondary); font-family:'STIX Two Text', 'Times New Roman', serif; font-size:0.8125rem; font-style:italic;
+  line-height:20px; letter-spacing:0.04em; cursor:pointer; transition:opacity var(--duration-fast) var(--ease-out), background-color var(--duration-fast) var(--ease-out); }
+.grapher-coordinates[data-quiet] { opacity:0; }
+.grapher-row:hover .grapher-coordinates, .grapher-row:focus-within .grapher-coordinates, .grapher-coordinates:focus-visible { opacity:1; }
+.grapher-row[data-trailing] .grapher-coordinates { color:var(--text-tertiary); }
+.grapher-coordinates:hover { background:var(--hover-bg); color:var(--text-color); }
+.grapher-coordinates:focus-visible { outline:2px solid var(--accent-color); outline-offset:-2px; }
+
 /* A row not being edited shows its typeset form; the transparent input lies on top, so a click edits it. */
 .grapher-field { position:relative; min-width:0; }
 .grapher-field[data-typeset] .grapher-input { position:absolute; inset:0; height:100%; opacity:0; }
@@ -254,6 +266,7 @@ button.grapher-bookmark-chevron:hover { color:var(--text-color); }
 .grapher-bookmark-table { display:inline-flex; align-items:center; gap:6px; font-size:0.8125rem; color:var(--text-secondary); }
 .grapher-bookmark-table svg { width:14px; height:14px; }
 .grapher-bookmark-view { display:inline-flex; flex:0 0 auto; color:var(--text-tertiary); }
+.grapher-bookmark-coordinates { flex:0 0 auto; color:var(--text-tertiary); font-family:'STIX Two Text', 'Times New Roman', serif; font-size:0.75rem; font-style:italic; }
 .grapher-bookmark-needs { flex:0 1 auto; min-width:0; max-width:40%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis;
   font-family:'Times New Roman', 'STIX Two Math', serif; font-style:italic; font-size:0.8125rem; color:var(--text-tertiary); }
 .grapher-bookmark-note { display:inline-flex; flex:0 0 auto; color:var(--text-tertiary); }
@@ -302,6 +315,7 @@ button.grapher-bookmark-chevron:hover { color:var(--text-color); }
   text-align:center; -moz-appearance:textfield; }
 .grapher-bound::-webkit-outer-spin-button, .grapher-bound::-webkit-inner-spin-button { -webkit-appearance:none; margin:0; }
 .grapher-bound:focus { outline:none; border-color:var(--accent-color); color:var(--text-color); }
+.grapher-panel .grapher-bound[aria-invalid='true'] { border-color:var(--danger-tint-text); }
 .grapher-range-bound { width:64px; }
 .grapher-levels-count { width:40px; }
 .grapher-bound:disabled { opacity:0.45; }

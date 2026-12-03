@@ -39,13 +39,14 @@ const FUNCTIONS = [
 const GREEK: Record<string, string> = {
   epsilon: 'ε', lambda: 'λ', alpha: 'α', gamma: 'γ', delta: 'δ', omega: 'ω', sigma: 'σ', theta: 'θ', beta: 'β', phi: 'φ', rho: 'ρ', tau: 'τ', mu: 'μ', pi: 'π'
 }
-const WORDS: [string, Tok][] = [
+export const WORDS: [string, Tok][] = [
   ...FUNCTIONS.map((word): [string, Tok] => [word, { t: 'fn', v: word }]),
   ...Object.entries(GREEK).map(([word, letter]): [string, Tok] => [word, { t: 'id', v: letter }]),
   ['infinity', { t: 'id', v: '∞' }],
   ['inf', { t: 'id', v: '∞' }],
   ['deg', { t: 'op', v: '°' }]
 ]
+const LATEX: Record<string, Tok> = { cdot: { t: 'op', v: '·' }, times: { t: 'op', v: '×' }, infty: { t: 'id', v: '∞' } }
 const SUPERSCRIPTS: Record<string, string> = { '⁰': '0', '¹': '1', '²': '2', '³': '3', '⁴': '4', '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9', '⁻': '-' }
 const DISPLAY_FN: Record<string, string> = { real: 'Re', imag: 'Im', sgn: 'sign', lg: 'log', asin: 'sin⁻¹', acos: 'cos⁻¹', atan: 'tan⁻¹', nthroot: 'root', int: '∫', integral: '∫' }
 /** Primes as typed (`'`, the typographic apostrophe, ′, ″, ‴), counted. */
@@ -104,6 +105,16 @@ export function tokenizeMath(source: string): Tok[] {
       tokens.push({ t: 'num', v: source.slice(i, j) })
       i = j
       continue
+    }
+    // `\pi`, `\sin`: a backslash before a known word, as the kernel reads it.
+    if (c === '\\') {
+      const word = /^[A-Za-z]+/.exec(source.slice(i + 1))?.[0] ?? ''
+      const sign = LATEX[word]
+      if (sign) tokens.push({ ...sign })
+      if (sign || WORDS.some(([known]) => known === word.toLowerCase())) {
+        i += sign ? 1 + word.length : 1
+        continue
+      }
     }
     if (isLetter(c)) {
       let j = i
@@ -555,15 +566,10 @@ export interface IntegralAxes {
 }
 
 const XYZ: IntegralAxes = { names: ['x', 'y', 'z'] }
-/** A sheet in cylindrical or spherical coordinates integrates over its own coordinates, with their volume element. */
-export const INTEGRAL_AXES: Partial<Record<string, IntegralAxes>> = {
-  cylindrical: { names: ['r', 'φ', 'z'], element: 'r' },
-  spherical: { names: ['ρ', 'θ', 'φ'], element: 'ρ² sin φ' }
-}
 let integralAxes = XYZ
 
 /** `otherwise` labels the branch of a piecewise function without a condition, in the sheet's language; `axes` names the
- * variables of a double or triple integral on a sheet whose coordinates are not x, y and z. */
+ * variables of a double or triple integral in a row whose coordinates are not x, y and z. */
 export const MathText = ({ text, otherwise, axes }: { text: string; otherwise?: string; axes?: IntegralAxes }): ReactElement => {
   const node = React.useMemo(() => {
     try {
